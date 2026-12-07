@@ -5,6 +5,8 @@ WHERE IS IT?
 - Not in the sidebar? Finder > Settings > Sidebar > tick "Connected servers".
 - Or: Finder > Go > Computer (Shift-Cmd-C).
 - It does NOT appear in Finder's "Network" list. That's normal.
+- Why "Phone.localhost"? Finder always names web-style drives after their
+  address. *.localhost always means "this Mac", so no settings are changed.
 
 IT WON'T CONNECT
 1. Unlock the Pixel.
@@ -31,6 +33,41 @@ FILES
 - Big copies: don't unplug until Finder finishes.
 - Google Drive, Dropbox, OneDrive and Android File Transfer do NOT interfere
   (that tip was for OpenMTP only).
+
+INSTALLER WON'T OPEN (after downloading from GitHub)
+- "You do not have appropriate access privileges": the scripts lost their
+  "executable" setting. In Terminal, in the downloaded folder, run:
+    chmod +x pixel-to-mac-transfer *.command
+- "cannot be opened because it is from an unidentified developer":
+  right-click the .command file > Open > Open. Or run, in that folder:
+    xattr -dr com.apple.quarantine .
+- macOS asks about a background item / login item: allow it. That's the
+  auto-mount watcher.
+- The installer downloads Google's adb (~15 MB) the first time, so it needs
+  internet.
+
+IS IT RUNNING?
+- In the downloaded folder:  ./pixel-to-mac-transfer status
+  Shows "mounted" or "not mounted", plus the background watcher
+  (com.pixeltomac.transfer) if it's installed.
+- Manual mode, without the watcher:
+    ./pixel-to-mac-transfer start   (add --readonly for safe mode)
+    ./pixel-to-mac-transfer stop
+
+"ADDRESS ALREADY IN USE" / SERVER WON'T START
+- An old copy of the server is still holding port 8765. Run
+  ./pixel-to-mac-transfer stop  (it kills any stray pixel_dav.py), or
+  run  pkill -f pixel_dav.py , then replug the phone.
+
+WHERE IT'S INSTALLED
+- Program: ~/Library/Application Support/Pixel to Mac Transfer/
+  (it runs from here, not Downloads, because macOS can stop background
+  programs from reading the Downloads folder).
+- Login item: ~/Library/LaunchAgents/com.pixeltomac.transfer.plist
+- Old name "Pixel Finder": install and uninstall both remove its leftovers
+  (com.pixelfinder.watch and Application Support/PixelFinder).
+- After changing the code, run "Install Auto-Mount" again so the installed
+  copy is updated.
 
 SAFE MODE (no changes allowed on the phone)
 - Create an empty file named "readonly" in:
