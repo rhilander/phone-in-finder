@@ -1,0 +1,11 @@
+# Google adb tools, downloaded on first run
+vendor/
+
+# Logs
+*.log
+logs/
+
+# Local tooling and macOS clutter
+.claude/
+.DS_Store
+__pycache__/
