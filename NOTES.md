@@ -1,0 +1,68 @@
+# Developer notes
+
+Background for anyone changing the code. For user help, see
+`TROUBLESHOOTING.txt`.
+
+## Goal
+View, copy, edit, rename and delete files on a Pixel directly in macOS
+Finder, mounting automatically on plug-in with no Terminal use. It replaces
+OpenMTP.
+
+## Design
+- **No kernel extension.** macFUSE isn't needed. `pixel_dav.py` is a WebDAV
+  server using only the Python standard library. It listens on
+  127.0.0.1:8765, and Finder mounts it natively.
+- **adb, not MTP.** It reads and writes the phone over USB debugging, so MTP
+  apps (Google Drive, Dropbox, Android File Transfer) don't interfere.
+- **Only `/sdcard`** is exposed (`--root` changes it). Android blocks
+  `Android/data`.
+- **Safe writes.** Uploads stream through `adb shell cat >` and are checked by
+  size. A short write is deleted.
+- **No Mac clutter on the phone.** Finder's `._*` and `.DS_Store` files are
+  kept in RAM and never written to the phone.
+- **Caching.** Folder listings are cached for 3 seconds, and any change clears
+  the cache.
+- **Deletes are permanent** because WebDAV has no Trash. A `readonly` flag file
+  (or `--readonly`) blocks all changes.
+- **Testing without a phone.** `pixel_dav.py --local DIR` serves a local
+  folder through `LocalBackend` instead of `AdbBackend`.
+
+## Files
+- `pixel_dav.py`: the server (`AdbBackend`, `LocalBackend`).
+- `pixel-to-mac-transfer`: the bash CLI:
+  `setup | start [--readonly] | stop | status | watch | install | uninstall`.
+  `watch` polls `adb get-state` every 4 seconds, mounts on plug-in, unmounts
+  on unplug, and sends notifications.
+- `Install Auto-Mount.command` and `Uninstall Auto-Mount.command`:
+  double-click wrappers for `install` and `uninstall`.
+- `vendor/` (not committed): Google's platform-tools, downloaded by `setup`.
+
+## How install works
+`install` downloads adb if it's missing. It copies the program into
+`~/Library/Application Support/Pixel to Mac Transfer/` and registers the
+LaunchAgent `com.pixeltomac.transfer`, which runs `watch`. It runs from that
+copy because macOS can block background programs from reading `~/Downloads`.
+It also removes the old `com.pixelfinder.watch` agent and the `PixelFinder`
+folder from the earlier name. Logs go to `watch.log` and `server.log` in that
+folder.
+
+## Decisions and history
+- Renamed from "Pixel Finder" to "Pixel to Mac Transfer".
+- Mounted as `http://Phone.localhost:8765/`, so Finder shows
+  "Phone.localhost". macOS resolves `*.localhost` to this Mac without any
+  `/etc/hosts` change, but Finder always labels the volume with the host name.
+  A lookup that named the drive after the phone model was added, then removed
+  on request.
+- It shows under Locations in the Finder sidebar, not in the "Network" list.
+- Fixed: a stale server could hold the port. `stop_server` now also runs
+  `pkill -f pixel_dav.py`.
+- Repo setup: uploaded through the GitHub website, which dropped the
+  `.gitignore` and the executable bits. Both were fixed afterwards. Commits use
+  the GitHub noreply address. No license for now.
+
+## Testing status
+- Tested on a real Pixel: it mounts and browses.
+- Tested with curl against `LocalBackend`: GET, PUT, ranges, COPY, MOVE, MKCOL,
+  DELETE, LOCK, chunked uploads and junk-file handling.
+- **Not yet tested:** large copies on a real phone, and a fresh re-install
+  after the "Phone" rename.
