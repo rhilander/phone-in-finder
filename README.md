@@ -41,4 +41,4 @@ Create an empty file named `readonly` in
 - Any process on your Mac can reach 127.0.0.1:8765 while it runs.
 - One phone at a time. Other apps (Drive, Dropbox, Android File Transfer) don't interfere.
 
-See `TROUBLESHOOTING.txt` if it won't connect.
+See `TROUBLESHOOTING.txt` if it won't connect, and `NOTES.md` for design notes and history.
