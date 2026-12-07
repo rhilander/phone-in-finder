@@ -1,0 +1,42 @@
+PIXEL TO MAC TRANSFER - TROUBLESHOOTING
+
+WHERE IS IT?
+- Finder sidebar > Locations > "Phone.localhost".
+- Not in the sidebar? Finder > Settings > Sidebar > tick "Connected servers".
+- Or: Finder > Go > Computer (Shift-Cmd-C).
+- It does NOT appear in Finder's "Network" list. That's normal.
+
+IT WON'T CONNECT
+1. Unlock the Pixel.
+2. Use a data-capable USB cable (some cables only charge). Try another port.
+3. Pull down the notification "Charging this device via USB" and choose
+   "File transfer".
+4. Tap ALLOW on the "Allow USB debugging?" pop-up (tick "Always allow").
+   You should get a Mac notification asking for this.
+5. USB debugging must be on: Settings > About phone > tap "Build number"
+   7 times, then Settings > System > Developer options > USB debugging ON.
+6. Unplug, wait 5 seconds, plug in again. Mounting takes a few seconds.
+7. Still nothing: restart the phone, then replug.
+8. Last resort: run "Uninstall Auto-Mount", then "Install Auto-Mount" again
+   (double-click the files in the pixel-to-mac-transfer folder).
+
+FINDER FREEZES / SHOWS A STALE DRIVE
+- Unplug the phone, wait 10 seconds. It should unmount itself.
+- If not: right-click the phone in the sidebar > Eject (or Force Quit Finder
+  from the Apple menu and relaunch it).
+
+FILES
+- Deleting is PERMANENT (no Trash on the phone). Finder will warn you.
+- Only shared storage (/sdcard) is visible. Android/data is blocked by Android.
+- Big copies: don't unplug until Finder finishes.
+- Google Drive, Dropbox, OneDrive and Android File Transfer do NOT interfere
+  (that tip was for OpenMTP only).
+
+SAFE MODE (no changes allowed on the phone)
+- Create an empty file named "readonly" in:
+  ~/Library/Application Support/Pixel to Mac Transfer/   then replug the phone.
+  Delete that file to turn it off.
+
+LOGS (if you need help)
+- ~/Library/Application Support/Pixel to Mac Transfer/watch.log
+- ~/Library/Application Support/Pixel to Mac Transfer/server.log

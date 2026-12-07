@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""
+pixel_dav.py - expose an Android phone's storage to macOS Finder.
+
+A tiny WebDAV server (stdlib only) bound to 127.0.0.1. Finder mounts it as a
+normal volume ("Connect to Server"), giving browse / copy / edit / rename /
+delete on the phone. File access goes through `adb`.
+
+Backends:
+  AdbBackend   - the real phone (default root /sdcard)
+  LocalBackend - a plain folder, used for testing without a phone
+"""
+import argparse
+import mimetypes
+import os
+import posixpath
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, unquote, urlsplit
+from xml.sax.saxutils import escape
+
+CHUNK = 1024 * 1024
+
+
+class Entry(object):
+    __slots__ = ("is_dir", "size", "mtime")
+
+    def __init__(self, is_dir, size, mtime):
+        self.is_dir, self.size, self.mtime = is_dir, size, mtime
+
+
+class FsError(Exception):
+    def __init__(self, status, msg=""):
+        Exception.__init__(self, msg)
+        self.status = status
+
+
+# --------------------------------------------------------------------------
+# Backends
+# --------------------------------------------------------------------------
+class LocalBackend(object):
+    """Serves a local folder. For tests."""
+
+    def __init__(self, root):
+        self.root = os.path.realpath(root)
+
+    def _p(self, p):
+        return os.path.join(self.root, p.lstrip("/"))
+
+    def stat(self, p):
+        try:
+            st = os.stat(self._p(p))
+        except OSError:
+            return None
+        return Entry(os.path.isdir(self._p(p)), st.st_size, int(st.st_mtime))
+
+    def listdir(self, p):
+        out = []
+        for n in os.listdir(self._p(p)):
+            e = self.stat(posixpath.join(p, n))
+            if e:
+                out.append((n, e))
+        return out
+
+    def read(self, p, start, length):
+        with open(self._p(p), "rb") as f:
+            f.seek(start)
+            left = length
+            while left is None or left > 0:
+                b = f.read(CHUNK if left is None else min(CHUNK, left))
+                if not b:
+                    break
+                if left is not None:
+                    left -= len(b)
+                yield b
+
+    def write(self, p, chunks, total):
+        with open(self._p(p), "wb") as f:
+            for c in chunks:
+                f.write(c)
+
+    def mkdir(self, p):
+        os.mkdir(self._p(p))
+
+    def remove(self, p):
+        t = self._p(p)
+        shutil.rmtree(t) if os.path.isdir(t) else os.remove(t)
+
+    def move(self, a, b):
+        shutil.move(self._p(a), self._p(b))
+
+    def copy(self, a, b):
+        s, d = self._p(a), self._p(b)
+        shutil.copytree(s, d) if os.path.isdir(s) else shutil.copy2(s, d)
+
+    def disk(self):
+        u = shutil.disk_usage(self.root)
+        return u.total, u.free
+
+
+class AdbBackend(object):
+    """Talks to the phone with `adb`. Every path is shell-quoted for the device."""
+
+    def __init__(self, adb, root="/sdcard", serial=None):
+        self.adb, self.root, self.serial = adb, root.rstrip("/"), serial
+
+    def _base(self):
+        return [self.adb] + (["-s", self.serial] if self.serial else [])
+
+    def _dev(self, p):
+        return self.root + p if p != "/" else self.root + "/"
+
+    def sh(self, cmd, timeout=60):
+        r = subprocess.run(self._base() + ["shell", cmd], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout)
+        return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+
+    def _ok(self, cmd, what):
+        rc, out, err = self.sh(cmd)
+        if rc != 0:
+            raise FsError(500, "%s failed: %s" % (what, (err or out).strip()))
+
+    @staticmethod
+    def _parse(line):
+        # "%F|%s|%Y|%n"  e.g. "regular file|1234|1700000000|./name"
+        parts = line.rstrip("\n").split("|", 3)
+        if len(parts) != 4:
+            return None
+        kind, size, mtime, name = parts
+        try:
+            return name, Entry(kind.startswith("directory"), int(size), int(mtime))
+        except ValueError:
+            return None
+
+    def stat(self, p):
+        rc, out, _ = self.sh("stat -L -c '%F|%s|%Y|%n' " + shlex.quote(self._dev(p)))
+        if rc != 0 or not out.strip():
+            return None
+        r = self._parse(out.splitlines()[0])
+        return r[1] if r else None
+
+    def listdir(self, p):
+        cmd = ("cd %s && find . -mindepth 1 -maxdepth 1 -exec stat -L -c '%%F|%%s|%%Y|%%n' {} +"
+               % shlex.quote(self._dev(p)))
+        rc, out, err = self.sh(cmd, timeout=120)
+        if rc != 0 and not out:
+            raise FsError(500, err.strip())
+        res = []
+        for line in out.splitlines():
+            r = self._parse(line)
+            if r:
+                name = r[0][2:] if r[0].startswith("./") else r[0]
+                res.append((name, r[1]))
+        return res
+
+    def read(self, p, start, length):
+        f = shlex.quote(self._dev(p))
+        cmd = "tail -c +%d %s" % (start + 1, f)
+        if length is not None:
+            cmd += " | head -c %d" % length
+        proc = subprocess.Popen(self._base() + ["exec-out", cmd], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+        try:
+            while True:
+                b = proc.stdout.read(CHUNK)
+                if not b:
+                    break
+                yield b
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def write(self, p, chunks, total):
+        dev = self._dev(p)
+        proc = subprocess.Popen(self._base() + ["shell", "cat > " + shlex.quote(dev)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        sent = 0
+        try:
+            for c in chunks:
+                proc.stdin.write(c)
+                sent += len(c)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        proc.wait()
+        # Integrity check: never leave a silently truncated file on the phone.
+        e = self.stat(p)
+        if proc.returncode != 0 or e is None or e.size != sent:
+            self.sh("rm -f " + shlex.quote(dev))
+            raise FsError(507, "write incomplete (%s of %s bytes)" % (e.size if e else 0, sent))
+
+    def mkdir(self, p):
+        self._ok("mkdir " + shlex.quote(self._dev(p)), "mkdir")
+
+    def remove(self, p):
+        self._ok("rm -rf " + shlex.quote(self._dev(p)), "delete")
+
+    def move(self, a, b):
+        self._ok("mv -f %s %s" % (shlex.quote(self._dev(a)), shlex.quote(self._dev(b))), "move")
+
+    def copy(self, a, b):
+        self._ok("cp -r %s %s" % (shlex.quote(self._dev(a)), shlex.quote(self._dev(b))), "copy")
+
+    def disk(self):
+        rc, out, _ = self.sh("df -k " + shlex.quote(self.root + "/"))
+        try:
+            f = out.strip().splitlines()[-1].split()
+            return int(f[1]) * 1024, int(f[3]) * 1024
+        except (IndexError, ValueError):
+            return None
+
+
+# --------------------------------------------------------------------------
+# Filesystem layer: caching + macOS junk files kept in RAM (never hit the phone)
+# --------------------------------------------------------------------------
+JUNK_NAMES = {".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd", ".hidden",
+              ".metadata_never_index", "Icon\r", ".localized", ".TemporaryItems"}
+
+
+def is_junk(path):
+    n = posixpath.basename(path)
+    return n.startswith("._") or n in JUNK_NAMES or "/.Trashes" in path or "/.Spotlight-V100" in path
+
+
+class Fs(object):
+    TTL = 3.0
+
+    def __init__(self, backend, readonly=False):
+        self.b, self.readonly = backend, readonly
+        self.junk = {}
+        self.cache = {}
+        self.lock = threading.Lock()
+        self._disk = (0, None)
+
+    def _dirlist(self, p):
+        now = time.time()
+        with self.lock:
+            hit = self.cache.get(p)
+            if hit and now - hit[0] < self.TTL:
+                return hit[1]
+        data = dict(self.b.listdir(p))
+        with self.lock:
+            self.cache[p] = (time.time(), data)
+        return data
+
+    def invalidate(self):
+        with self.lock:
+            self.cache.clear()
+
+    def stat(self, p):
+        if p == "/":
+            return Entry(True, 0, int(time.time()))
+        if is_junk(p):
+            d = self.junk.get(p)
+            return None if d is None else Entry(False, len(d), int(time.time()))
+        parent = posixpath.dirname(p) or "/"
+        with self.lock:
+            hit = self.cache.get(parent)
+            if hit and time.time() - hit[0] < self.TTL:
+                return hit[1].get(posixpath.basename(p))
+        return self.b.stat(p)
+
+    def listdir(self, p):
+        return [(n, e) for n, e in self._dirlist(p).items() if not is_junk(n)]
+
+    def disk(self):
+        if time.time() - self._disk[0] > 30:
+            try:
+                self._disk = (time.time(), self.b.disk())
+            except Exception:
+                self._disk = (time.time(), None)
+        return self._disk[1]
+
+    def _w(self):
+        if self.readonly:
+            raise FsError(403, "read-only mode")
+
+    def write(self, p, chunks, total):
+        if is_junk(p):
+            self.junk[p] = b"".join(chunks)
+            return
+        self._w()
+        try:
+            self.b.write(p, chunks, total)
+        finally:
+            self.invalidate()
+
+    def mutate(self, name, *args):
+        self._w()
+        try:
+            getattr(self.b, name)(*args)
+        finally:
+            self.invalidate()
+
+    def remove(self, p):
+        if is_junk(p):
+            self.junk.pop(p, None)
+            return
+        self.mutate("remove", p)
+
+    def read(self, p, s, l):
+        if is_junk(p):
+            d = self.junk.get(p, b"")
+            return iter([d[s:] if l is None else d[s:s + l]])
+        return self.b.read(p, s, l)
+
+
+# --------------------------------------------------------------------------
+# WebDAV handler
+# --------------------------------------------------------------------------
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "PixelDAV/1.0"
+    fs = None  # set at startup
+    quiet = True
+
+    def log_message(self, fmt, *args):
+        if not self.quiet:
+            sys.stderr.write("%s\n" % (fmt % args))
+
+    # -- helpers ------------------------------------------------------------
+    def _norm(self, url):
+        p = unquote(urlsplit(url).path)
+        p = posixpath.normpath("/" + p.lstrip("/"))
+        return "/" if p in (".", "") else p
+
+    def rpath(self):
+        return self._norm(self.path)
+
+    def reply(self, code, body=b"", headers=None, ctype=None):
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        if ctype:
+            self.send_header("Content-Type", ctype)
+        self.send_header("DAV", "1, 2")
+        self.send_header("MS-Author-Via", "DAV")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def body_iter(self):
+        te = self.headers.get("Transfer-Encoding", "").lower()
+        if "chunked" in te:
+            while True:
+                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    while self.rfile.readline().strip():
+                        pass
+                    return
+                left = size
+                while left:
+                    b = self.rfile.read(min(CHUNK, left))
+                    if not b:
+                        return
+                    left -= len(b)
+                    yield b
+                self.rfile.readline()
+        else:
+            left = int(self.headers.get("Content-Length") or 0)
+            while left:
+                b = self.rfile.read(min(CHUNK, left))
+                if not b:
+                    return
+                left -= len(b)
+                yield b
+
+    def drain(self):
+        for _ in self.body_iter():
+            pass
+
+    def dispatch(self, fn):
+        try:
+            fn()
+        except FsError as e:
+            self.drain_safe()
+            self.reply(e.status, str(e).encode(), ctype="text/plain")
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as e:  # noqa
+            self.drain_safe()
+            self.close_connection = True
+            self.reply(500, ("%s: %s" % (type(e).__name__, e)).encode(), ctype="text/plain")
+
+    def drain_safe(self):
+        try:
+            self.drain()
+        except Exception:
+            self.close_connection = True
+
+    # -- methods ------------------------------------------------------------
+    def do_OPTIONS(self):
+        def f():
+            self.drain()
+            self.reply(200, headers={
+                "Allow": "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MOVE, COPY, PROPFIND, PROPPATCH, LOCK, UNLOCK"})
+        self.dispatch(f)
+
+    def _props(self, href, e, with_quota):
+        name = posixpath.basename(href.rstrip("/")) or "Pixel"
+        rt = "<D:collection/>" if e.is_dir else ""
+        x = ["<D:response><D:href>%s</D:href><D:propstat><D:prop>" % escape(quote(href))]
+        x.append("<D:displayname>%s</D:displayname>" % escape(name))
+        x.append("<D:resourcetype>%s</D:resourcetype>" % rt)
+        x.append("<D:getlastmodified>%s</D:getlastmodified>" % formatdate(e.mtime, usegmt=True))
+        x.append("<D:creationdate>%s</D:creationdate>" % iso(e.mtime))
+        if not e.is_dir:
+            x.append("<D:getcontentlength>%d</D:getcontentlength>" % e.size)
+            x.append("<D:getcontenttype>%s</D:getcontenttype>" %
+                     (mimetypes.guess_type(name)[0] or "application/octet-stream"))
+        else:
+            d = self.fs.disk() if with_quota else None
+            if d:
+                x.append("<D:quota-available-bytes>%d</D:quota-available-bytes>" % d[1])
+                x.append("<D:quota-used-bytes>%d</D:quota-used-bytes>" % (d[0] - d[1]))
+        x.append("<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope>"
+                 "<D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>")
+        x.append("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+        return "".join(x)
+
+    def do_PROPFIND(self):
+        def f():
+            self.drain()
+            p = self.rpath()
+            e = self.fs.stat(p)
+            if e is None:
+                return self.reply(404, b"not found", ctype="text/plain")
+            depth = self.headers.get("Depth", "1")
+            href = p if not e.is_dir or p.endswith("/") else p + "/"
+            parts = [self._props(href, e, True)]
+            if e.is_dir and depth != "0":
+                for n, ce in sorted(self.fs.listdir(p)):
+                    ch = posixpath.join(p, n) + ("/" if ce.is_dir else "")
+                    parts.append(self._props(ch, ce, False))
+            body = ('<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">%s</D:multistatus>'
+                    % "".join(parts)).encode()
+            self.reply(207, body, ctype='application/xml; charset="utf-8"')
+        self.dispatch(f)
+
+    def do_PROPPATCH(self):
+        def f():
+            self.drain()
+            p = self.rpath()
+            body = ('<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response>'
+                    "<D:href>%s</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status>"
+                    "</D:propstat></D:response></D:multistatus>" % escape(quote(p))).encode()
+            self.reply(207, body, ctype='application/xml; charset="utf-8"')
+        self.dispatch(f)
+
+    def _get(self):
+        p = self.rpath()
+        e = self.fs.stat(p)
+        if e is None:
+            return self.reply(404, b"not found", ctype="text/plain")
+        if e.is_dir:
+            return self.reply(200, b"", ctype="text/html")
+        start, length, code = 0, None, 200
+        rng = self.headers.get("Range", "")
+        extra = {"Accept-Ranges": "bytes",
+                 "Last-Modified": formatdate(e.mtime, usegmt=True)}
+        if rng.startswith("bytes=") and e.size > 0:
+            a, _, b = rng[6:].split(",")[0].partition("-")
+            if a == "":
+                n = int(b)
+                start, end = max(0, e.size - n), e.size - 1
+            else:
+                start, end = int(a), (int(b) if b else e.size - 1)
+            end = min(end, e.size - 1)
+            if start > end:
+                return self.reply(416, headers={"Content-Range": "bytes */%d" % e.size})
+            length, code = end - start + 1, 206
+            extra["Content-Range"] = "bytes %d-%d/%d" % (start, end, e.size)
+        total = length if length is not None else e.size
+        ctype = mimetypes.guess_type(p)[0] or "application/octet-stream"
+        self.send_response(code)
+        self.send_header("Content-Length", str(total))
+        self.send_header("Content-Type", ctype)
+        for k, v in extra.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        sent = 0
+        for chunk in self.fs.read(p, start, total):
+            self.wfile.write(chunk)
+            sent += len(chunk)
+        if sent != total:  # promised more than we delivered: drop the connection
+            self.close_connection = True
+
+    def do_GET(self):
+        self.dispatch(self._get)
+
+    do_HEAD = do_GET
+
+    def do_PUT(self):
+        def f():
+            p = self.rpath()
+            parent = self.fs.stat(posixpath.dirname(p) or "/")
+            if parent is None or not parent.is_dir:
+                self.drain()
+                return self.reply(409, b"parent missing", ctype="text/plain")
+            old = self.fs.stat(p)
+            if old is not None and old.is_dir:
+                self.drain()
+                return self.reply(405, b"is a directory", ctype="text/plain")
+            total = int(self.headers.get("Content-Length") or -1)
+            self.fs.write(p, self.body_iter(), total)
+            self.reply(204 if old else 201)
+        self.dispatch(f)
+
+    def do_DELETE(self):
+        def f():
+            self.drain()
+            p = self.rpath()
+            if p == "/":
+                return self.reply(403, b"refusing to delete the root", ctype="text/plain")
+            if self.fs.stat(p) is None:
+                return self.reply(404, b"not found", ctype="text/plain")
+            self.fs.remove(p)
+            self.reply(204)
+        self.dispatch(f)
+
+    def do_MKCOL(self):
+        def f():
+            self.drain()
+            p = self.rpath()
+            if self.fs.stat(p) is not None:
+                return self.reply(405, b"exists", ctype="text/plain")
+            par = self.fs.stat(posixpath.dirname(p) or "/")
+            if par is None or not par.is_dir:
+                return self.reply(409, b"parent missing", ctype="text/plain")
+            self.fs.mutate("mkdir", p)
+            self.reply(201)
+        self.dispatch(f)
+
+    def _transfer(self, op):
+        self.drain()
+        src = self.rpath()
+        dst_hdr = self.headers.get("Destination")
+        if not dst_hdr:
+            return self.reply(400, b"no Destination", ctype="text/plain")
+        dst = self._norm(dst_hdr)
+        se = self.fs.stat(src)
+        if se is None:
+            return self.reply(404, b"not found", ctype="text/plain")
+        if src == "/" or dst == "/" or dst == src or dst.startswith(src.rstrip("/") + "/"):
+            return self.reply(403, b"invalid destination", ctype="text/plain")
+        par = self.fs.stat(posixpath.dirname(dst) or "/")
+        if par is None or not par.is_dir:
+            return self.reply(409, b"parent missing", ctype="text/plain")
+        existed = self.fs.stat(dst) is not None
+        if existed:
+            if self.headers.get("Overwrite", "T").upper() == "F":
+                return self.reply(412, b"destination exists", ctype="text/plain")
+            self.fs.remove(dst)
+        if is_junk(src) or is_junk(dst):
+            data = self.fs.junk.get(src)
+            if data is not None:
+                self.fs.junk[dst] = data
+                if op == "move":
+                    self.fs.junk.pop(src, None)
+            return self.reply(204 if existed else 201)
+        self.fs.mutate(op, src, dst)
+        self.reply(204 if existed else 201)
+
+    def do_MOVE(self):
+        self.dispatch(lambda: self._transfer("move"))
+
+    def do_COPY(self):
+        self.dispatch(lambda: self._transfer("copy"))
+
+    def do_LOCK(self):
+        def f():
+            self.drain()
+            p = self.rpath()
+            token = "opaquelocktoken:%x" % (hash((p, time.time())) & 0xFFFFFFFF)
+            body = ('<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery>'
+                    "<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/>"
+                    "</D:lockscope><D:depth>0</D:depth><D:timeout>Second-600</D:timeout>"
+                    "<D:locktoken><D:href>%s</D:href></D:locktoken></D:activelock>"
+                    "</D:lockdiscovery></D:prop>" % token).encode()
+            self.reply(200, body, headers={"Lock-Token": "<%s>" % token},
+                       ctype='application/xml; charset="utf-8"')
+        self.dispatch(f)
+
+    def do_UNLOCK(self):
+        self.dispatch(lambda: (self.drain(), self.reply(204)))
+
+
+# --------------------------------------------------------------------------
+def find_adb(explicit):
+    if explicit:
+        return explicit
+    here = os.path.dirname(os.path.abspath(__file__))
+    for c in (os.path.join(here, "vendor", "platform-tools", "adb"), shutil.which("adb")):
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Expose an Android phone to Finder over WebDAV.")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--adb", help="path to adb")
+    ap.add_argument("--serial", help="adb device serial (if several are connected)")
+    ap.add_argument("--root", default="/sdcard", help="phone folder to expose (default /sdcard)")
+    ap.add_argument("--readonly", action="store_true", help="block copy-to/edit/delete")
+    ap.add_argument("--local", metavar="DIR", help="serve a local folder instead (testing)")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    a = ap.parse_args()
+
+    if a.local:
+        backend = LocalBackend(a.local)
+    else:
+        adb = find_adb(a.adb)
+        if not adb:
+            sys.exit("adb not found. Run: ./pixel-to-mac-transfer setup")
+        backend = AdbBackend(adb, a.root, a.serial)
+    Handler.fs = Fs(backend, a.readonly)
+    Handler.quiet = not a.verbose
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    srv.daemon_threads = True
+    print("Serving on http://127.0.0.1:%d/  (%s%s)" % (
+        a.port, a.local or ("phone:" + a.root), ", read-only" if a.readonly else ""), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

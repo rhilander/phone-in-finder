@@ -1,0 +1,134 @@
+#!/bin/bash
+# Pixel to Mac Transfer: mount your Pixel's storage in Finder.
+#   setup | start [--readonly] | stop | status | watch | install | uninstall
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PORT=8765
+PIDFILE="$HERE/.server.pid"
+LOG="$HERE/server.log"
+APP="$HOME/Library/Application Support/Pixel to Mac Transfer"
+PLIST="$HOME/Library/LaunchAgents/com.pixeltomac.transfer.plist"
+LABEL="com.pixeltomac.transfer"
+
+notify() { osascript -e "display notification \"$1\" with title \"Pixel to Mac Transfer\"" >/dev/null 2>&1; }
+find_adb() {
+  if [ -x "$HERE/vendor/platform-tools/adb" ]; then echo "$HERE/vendor/platform-tools/adb"
+  else command -v adb; fi
+}
+# Mount points of our WebDAV volume (any name ending in localhost on our port).
+mount_points() { mount | grep -E "^http://[^ ]*localhost:$PORT/ on " | sed -E 's/^.* on (.*) \(webdav.*$/\1/'; }
+is_mounted() { [ -n "$(mount_points)" ]; }
+
+setup() {
+  if [ -x "$HERE/vendor/platform-tools/adb" ]; then echo "adb already installed."; return; fi
+  echo "Downloading Google's Android platform-tools (adb, ~15 MB) into $HERE/vendor ..."
+  mkdir -p "$HERE/vendor/dl" && cd "$HERE/vendor" || exit 1
+  curl -fL -o dl/pt.zip https://dl.google.com/android/repository/platform-tools-latest-darwin.zip || exit 1
+  unzip -q -o dl/pt.zip -d . && rm -rf dl
+}
+
+stop_server() {
+  [ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null; rm -f "$PIDFILE"
+  pkill -f "pixel_dav.py" 2>/dev/null   # also catches strays from older runs/folders
+  sleep 0.5
+}
+
+unmount_all() {
+  mount_points | while read -r v; do diskutil unmount force "$v" >/dev/null 2>&1; done
+}
+
+# Start server + mount. Returns 0 on success.
+do_mount() {
+  local ADB; ADB="$(find_adb)"; [ -z "$ADB" ] && return 2
+  stop_server
+  local extra=""; [ -f "$HERE/readonly" ] && extra="--readonly"
+  nohup python3 "$HERE/pixel_dav.py" --adb "$ADB" --port $PORT $extra "$@" >"$LOG" 2>&1 &
+  echo $! > "$PIDFILE"; sleep 1
+  kill -0 "$(cat "$PIDFILE")" 2>/dev/null || return 1
+  URL="http://Phone.localhost:$PORT/"
+  osascript -e "mount volume \"$URL\"" >/dev/null 2>&1
+}
+
+start() {
+  local ADB; ADB="$(find_adb)"
+  [ -z "$ADB" ] && { echo "adb not found. Run: ./pixel-to-mac-transfer setup"; exit 1; }
+  "$ADB" start-server >/dev/null 2>&1
+  local STATE; STATE="$("$ADB" get-state 2>&1 | tail -1)"
+  [ "$STATE" != "device" ] && { echo "Phone not ready ($STATE). See TROUBLESHOOTING.txt"; exit 1; }
+  do_mount "$@" && echo "Mounted. Look for your phone under Locations in the Finder sidebar." || echo "Failed - see $LOG"
+}
+
+stop() { unmount_all; stop_server; echo "Stopped."; }
+
+# Background watcher: mount on plug-in, unmount on unplug.
+watch() {
+  local ADB last="" state
+  ADB="$(find_adb)"; [ -z "$ADB" ] && { echo "adb missing"; exit 1; }
+  "$ADB" start-server >/dev/null 2>&1
+  while true; do
+    state="$("$ADB" get-state 2>&1 | tail -1)"
+    [ "$state" = "device" ] || state="${state:-none}"
+    if [ "$state" != "$last" ]; then
+      if [ "$state" = "device" ]; then
+        if do_mount; then notify "Connected. Your phone is under Locations in the Finder sidebar."
+        else notify "Connected, but mounting failed. See TROUBLESHOOTING.txt."; fi
+      else
+        [ "$last" = "device" ] && { unmount_all; stop_server; notify "Disconnected."; }
+        case "$state" in
+          *unauthorized*) notify "Tap Allow on the phone's USB debugging prompt.";;
+        esac
+      fi
+      last="$state"
+    fi
+    sleep 4
+  done
+}
+
+# Remove anything installed under the old name (Pixel Finder)
+remove_legacy() {
+  launchctl bootout "gui/$(id -u)/com.pixelfinder.watch" 2>/dev/null
+  rm -f "$HOME/Library/LaunchAgents/com.pixelfinder.watch.plist"
+  rm -rf "$HOME/Library/Application Support/PixelFinder"
+}
+
+install_agent() {
+  [ -x "$HERE/vendor/platform-tools/adb" ] || setup
+  remove_legacy; unmount_all; stop_server   # clear any manual session so the port is free
+  mkdir -p "$APP" "$HOME/Library/LaunchAgents"
+  cp "$HERE/pixel-to-mac-transfer" "$HERE/pixel_dav.py" "$HERE/TROUBLESHOOTING.txt" "$APP/" 2>/dev/null
+  rm -rf "$APP/vendor"; cp -R "$HERE/vendor" "$APP/vendor"
+  chmod +x "$APP/pixel-to-mac-transfer"
+  cat > "$PLIST" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL</string>
+<key>ProgramArguments</key><array><string>/bin/bash</string><string>$APP/pixel-to-mac-transfer</string><string>watch</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>StandardOutPath</key><string>$APP/watch.log</string>
+<key>StandardErrorPath</key><string>$APP/watch.log</string>
+</dict></plist>
+PL
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "Auto-mount installed. Plug in your Pixel."
+}
+
+uninstall_agent() {
+  remove_legacy
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+  rm -f "$PLIST"; unmount_all
+  [ -f "$APP/.server.pid" ] && kill "$(cat "$APP/.server.pid")" 2>/dev/null
+  rm -rf "$APP"
+  echo "Auto-mount removed."
+}
+
+case "$1" in
+  setup) setup;;
+  start) shift; start "$@";;
+  stop) stop;;
+  watch) watch;;
+  install) install_agent;;
+  uninstall) uninstall_agent;;
+  status) is_mounted && echo "mounted" || echo "not mounted"; launchctl list | grep $LABEL;;
+  *) sed -n '2,3p' "$0";;
+esac
