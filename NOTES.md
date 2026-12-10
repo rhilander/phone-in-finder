@@ -18,6 +18,18 @@ OpenMTP.
   `Android/data`.
 - **Safe writes.** Uploads stream through `adb shell cat >` and are checked by
   size. A short write is deleted.
+- **Photos sees new files right away.** adb writes files straight to storage,
+  which skips Android's media database (MediaStore), so Google Photos and
+  Gallery wouldn't notice them until Android rescanned on its own or Photos
+  was force-closed. MTP tools like OpenMTP don't have this problem because MTP
+  goes through MediaStore. After every copy, move, rename or delete,
+  `MediaScanner` sends the `MEDIA_SCANNER_SCAN_FILE` broadcast for each changed
+  path (`am broadcast ... -d file:///storage/emulated/0/...`). It runs on a
+  background thread, batches bursts into one `adb shell` call about half a
+  second after the last change, and ignores errors, so it never slows or fails
+  a copy. The broadcast is officially deprecated but still works on Android 16
+  (scrcpy uses it too); `cmd media_scanner` and the `scan_file` content call
+  don't work across all versions. `--no-media-scan` turns it off.
 - **No Mac clutter on the phone.** Finder's `._*` and `.DS_Store` files are
   kept in RAM and never written to the phone.
 - **Caching.** Folder listings are cached for 3 seconds, and any change clears
@@ -64,5 +76,9 @@ folder.
 - Tested on a real Pixel: it mounts and browses.
 - Tested with curl against `LocalBackend`: GET, PUT, ranges, COPY, MOVE, MKCOL,
   DELETE, LOCK, chunked uploads and junk-file handling.
+- Media scan: tested with a fake `adb`/`am` (correct commands, batching,
+  junk files skipped, odd characters encoded).
 - **Not yet tested:** large copies on a real phone, and a fresh re-install
-  after the "Phone" rename.
+  after the "Phone" rename. Media scan on a real phone is untested: that
+  Google Photos picks up copied photos without a restart, that deleted or
+  moved files leave Photos, and how it behaves on the older Pixel XL.
