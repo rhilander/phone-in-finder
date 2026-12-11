@@ -37,6 +37,8 @@ Create an empty file named `readonly` in
 - Deleting from Finder is **permanent** (no Trash on the phone).
 - Only shared storage (`/sdcard`) is exposed; Android blocks `Android/data`.
 - Copies stream through adb with a size check; a short write is removed.
+- Copied photos and videos are indexed on the phone right away, so Google
+  Photos and Gallery see them without a restart.
 - macOS `._*` / `.DS_Store` files stay in RAM, never written to the phone.
 - Any process on your Mac can reach 127.0.0.1:8765 while it runs.
 - One phone at a time. Other apps (Drive, Dropbox, Android File Transfer) don't interfere.

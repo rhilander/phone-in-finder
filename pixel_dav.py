@@ -104,11 +104,78 @@ class LocalBackend(object):
         return u.total, u.free
 
 
+class MediaScanner(object):
+    """Tells Android's media database about files we changed, in the background.
+
+    Files written with adb bypass MediaStore, so Google Photos and Gallery
+    don't see them until Android rescans on its own. After each write, move or
+    delete we ask the phone to scan that path with the MEDIA_SCANNER_SCAN_FILE
+    broadcast (works from old Pixels up to at least Android 16; scanning a
+    deleted path drops it from the database). Paths are batched into one
+    `adb shell` call and errors are ignored, so copies are never slowed or
+    failed by this.
+    """
+
+    DELAY = 0.5  # gather a burst of changes into one adb call
+    BATCH = 25
+
+    def __init__(self, base):
+        self.base = base  # callable -> adb command prefix
+        self.pending = []
+        self.cond = threading.Condition()
+        t = threading.Thread(target=self._run, name="media-scan")
+        t.daemon = True
+        t.start()
+
+    @staticmethod
+    def device_path(p):
+        # MediaStore stores real paths; /sdcard is a symlink to this.
+        if p == "/sdcard" or p.startswith("/sdcard/"):
+            p = "/storage/emulated/0" + p[len("/sdcard"):]
+        return p
+
+    @classmethod
+    def command(cls, paths):
+        parts = []
+        for p in paths:
+            uri = "file://" + quote(cls.device_path(p), safe="/")
+            parts.append("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d %s"
+                         " >/dev/null 2>&1" % shlex.quote(uri))
+        return "; ".join(parts)
+
+    def add(self, *paths):
+        with self.cond:
+            for p in paths:
+                if p not in self.pending:
+                    self.pending.append(p)
+            self.cond.notify()
+
+    def _run(self):
+        while True:
+            with self.cond:
+                while not self.pending:
+                    self.cond.wait()
+            time.sleep(self.DELAY)
+            with self.cond:
+                batch, self.pending = self.pending[:self.BATCH], self.pending[self.BATCH:]
+            try:
+                subprocess.run(self.base() + ["shell", self.command(batch)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=60)
+            except Exception:
+                pass
+
+
 class AdbBackend(object):
     """Talks to the phone with `adb`. Every path is shell-quoted for the device."""
 
-    def __init__(self, adb, root="/sdcard", serial=None):
+    def __init__(self, adb, root="/sdcard", serial=None, media_scan=True):
         self.adb, self.root, self.serial = adb, root.rstrip("/"), serial
+        self.scanner = MediaScanner(self._base) if media_scan else None
+
+    def _scan(self, *paths):
+        if self.scanner:
+            self.scanner.add(*[self._dev(p) for p in paths])
 
     def _base(self):
         return [self.adb] + (["-s", self.serial] if self.serial else [])
@@ -197,18 +264,22 @@ class AdbBackend(object):
         if proc.returncode != 0 or e is None or e.size != sent:
             self.sh("rm -f " + shlex.quote(dev))
             raise FsError(507, "write incomplete (%s of %s bytes)" % (e.size if e else 0, sent))
+        self._scan(p)
 
     def mkdir(self, p):
         self._ok("mkdir " + shlex.quote(self._dev(p)), "mkdir")
 
     def remove(self, p):
         self._ok("rm -rf " + shlex.quote(self._dev(p)), "delete")
+        self._scan(p)
 
     def move(self, a, b):
         self._ok("mv -f %s %s" % (shlex.quote(self._dev(a)), shlex.quote(self._dev(b))), "move")
+        self._scan(a, b)
 
     def copy(self, a, b):
         self._ok("cp -r %s %s" % (shlex.quote(self._dev(a)), shlex.quote(self._dev(b))), "copy")
+        self._scan(b)
 
     def disk(self):
         rc, out, _ = self.sh("df -k " + shlex.quote(self.root + "/"))
@@ -619,6 +690,8 @@ def main():
     ap.add_argument("--serial", help="adb device serial (if several are connected)")
     ap.add_argument("--root", default="/sdcard", help="phone folder to expose (default /sdcard)")
     ap.add_argument("--readonly", action="store_true", help="block copy-to/edit/delete")
+    ap.add_argument("--no-media-scan", action="store_true",
+                    help="don't ask the phone to index changed files for Photos/Gallery")
     ap.add_argument("--local", metavar="DIR", help="serve a local folder instead (testing)")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
@@ -629,7 +702,7 @@ def main():
         adb = find_adb(a.adb)
         if not adb:
             sys.exit("adb not found. Run: ./pixel-to-mac-transfer setup")
-        backend = AdbBackend(adb, a.root, a.serial)
+        backend = AdbBackend(adb, a.root, a.serial, media_scan=not a.no_media_scan)
     Handler.fs = Fs(backend, a.readonly)
     Handler.quiet = not a.verbose
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
