@@ -31,6 +31,11 @@ FILES
 - Deleting is PERMANENT (no Trash on the phone). Finder will warn you.
 - Only shared storage (/sdcard) is visible. Android/data is blocked by Android.
 - Big copies: don't unplug until Finder finishes.
+- New photos should show up in Google Photos / Gallery within a few
+  seconds of the copy finishing (the app asks the phone to index each file).
+  If they don't: wait a few seconds and pull down to refresh in Photos. Still
+  missing? Force-close Photos and reopen it. If you always need to do that,
+  the indexing step isn't working on your phone.
 - Google Drive, Dropbox, OneDrive and Android File Transfer do NOT interfere
   (that tip was for OpenMTP only).
 
