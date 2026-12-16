@@ -1,46 +1,89 @@
-# Pixel to Mac Transfer
+# Phone in Finder
 
-Mounts an Android phone's storage (built for a Pixel) as a normal Finder drive:
+Shows an Android phone's storage as a normal drive in the macOS Finder:
 browse, preview, copy both ways, edit, rename, create folders, delete. It
-mounts automatically when you plug the phone in and unmounts when you unplug it.
+mounts by itself when you plug the phone in and unmounts when you unplug it.
+
+> **Tested on Google Pixel phones. Shared as-is and not actively maintained.**
+> Other Android phones may well work, since it only uses Android's standard
+> USB debugging, but they haven't been tested. Bug reports and feature
+> requests probably won't get an answer. Forks are welcome: if it doesn't
+> work on your phone, feel free to fork it and fix it for yourself.
 
 No kernel extension and no macFUSE. A small local WebDAV bridge
-(`pixel_dav.py`, Python standard library only, listens on 127.0.0.1 only) is
-mounted by Finder itself and reads/writes the phone through `adb`.
-Requires macOS and the system `python3`.
+(`phone_dav.py`, Python standard library only, listens on 127.0.0.1 only) is
+mounted by Finder itself and reads and writes the phone through Google's `adb`
+tool. Mac only.
 
-## Install
-1. On the phone: Settings > About phone > tap **Build number** 7 times, then
-   Settings > System > Developer options > **USB debugging** ON.
-2. Double-click **Install Auto-Mount.command**. It downloads Google's `adb`
-   (platform-tools) if missing, copies the program to
-   `~/Library/Application Support/Pixel to Mac Transfer`, and registers a
-   background login item. Allow it if macOS asks about background items.
-3. Plug in the phone, unlock it, choose **File transfer** in the USB
-   notification, and tap **Allow** on the USB-debugging prompt.
+## 1. Turn on USB debugging on the phone
+Menu names vary a little between brands; use the search box in Settings if
+you can't find something.
 
-The drive appears in Finder's sidebar under Locations as **Phone.localhost**.
-(Finder names web-style drives after their address. It won't show in the
-"Network" list.)
+1. Open **Settings > About phone** and tap **Build number** 7 times until it
+   says you're a developer. On some phones Build number is inside
+   **Software information** or **Version**.
+2. Open **Developer options**. It's usually in **Settings > System**, or at
+   the bottom of the main Settings list.
+3. Turn on **USB debugging**.
 
-Remove everything with **Uninstall Auto-Mount.command**.
+## 2. Install on the Mac
+Open **Terminal** (in Applications > Utilities), paste this line and press
+Return:
+
+    curl -fsSL https://raw.githubusercontent.com/rhilander/phone-in-finder/main/install.sh | bash
+
+It downloads the app and Google's `adb` (about 15 MB), installs them in
+`~/Library/Application Support/Phone in Finder` and adds a background login
+item. Allow it if macOS asks about a background item. If macOS asks to
+install the "command line developer tools", click Install, then run the line
+again (they provide `python3`).
+
+Prefer not to use Terminal? Download the ZIP from the green **Code** button,
+unzip it and double-click **Install Phone in Finder.command**. macOS may say
+it's from an unidentified developer: right-click it, choose **Open**, then
+**Open** again.
+
+## 3. Plug in the phone
+Unlock it, and tap **Allow** on the "Allow USB debugging?" prompt (tick
+"Always allow from this computer"). If the phone asks what the USB connection
+is for, choose **File transfer**.
+
+The phone appears in Finder's sidebar under **Locations** as
+**Phone.localhost**. (Finder names this kind of drive after its address. It
+won't show in the "Network" list.)
+
+## Uninstall
+
+    curl -fsSL https://raw.githubusercontent.com/rhilander/phone-in-finder/main/install.sh | bash -s uninstall
+
+Or double-click **Uninstall Phone in Finder.command** from the ZIP.
+
+## Good to know
+- Deleting from Finder is **permanent** (there's no Trash on the phone).
+- Only shared storage (`/sdcard`: Photos, Downloads, and so on) is shown.
+  Android blocks `Android/data`.
+- Copies are checked by size, and a cut-off copy never replaces a file.
+- Copied photos and videos are indexed on the phone right away, so Google
+  Photos and Gallery apps see them without a restart.
+- macOS `._*` / `.DS_Store` files stay on the Mac and are never written to the
+  phone.
+- One phone at a time. If several are plugged in, the first one that's ready
+  is used.
+- Any program on your Mac can reach 127.0.0.1:8765 while the phone is mounted.
+- Other apps (Google Drive, Dropbox, Android File Transfer) don't interfere.
+
+## Safe mode (read-only)
+Create an empty file named `readonly` in
+`~/Library/Application Support/Phone in Finder/` and replug the phone.
 
 ## Manual use (optional)
-    ./pixel-to-mac-transfer start [--readonly]
-    ./pixel-to-mac-transfer stop
+From the downloaded folder:
 
-## Safe mode
-Create an empty file named `readonly` in
-`~/Library/Application Support/Pixel to Mac Transfer/` and replug the phone.
+    ./phone-in-finder start [--readonly]
+    ./phone-in-finder stop
 
-## Notes
-- Deleting from Finder is **permanent** (no Trash on the phone).
-- Only shared storage (`/sdcard`) is exposed; Android blocks `Android/data`.
-- Copies stream through adb with a size check; a short write is removed.
-- Copied photos and videos are indexed on the phone right away, so Google
-  Photos and Gallery see them without a restart.
-- macOS `._*` / `.DS_Store` files stay in RAM, never written to the phone.
-- Any process on your Mac can reach 127.0.0.1:8765 while it runs.
-- One phone at a time. Other apps (Drive, Dropbox, Android File Transfer) don't interfere.
+See `TROUBLESHOOTING.txt` if it won't connect, and `NOTES.md` for design notes
+and history.
 
-See `TROUBLESHOOTING.txt` if it won't connect, and `NOTES.md` for design notes and history.
+## Licence
+MIT. See `LICENSE`. Free to use, change and share, with no warranty.
