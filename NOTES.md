@@ -12,7 +12,9 @@ replaces OpenMTP. Built and tested on Google Pixels.
 Shared free on GitHub under the MIT licence, as-is and not actively
 maintained. The aim is close to zero maintenance: no per-brand fixes, no
 promised support. People with other phones are invited to fork it. Only
-general changes that help every phone are made here.
+general changes that help every phone are made here. On GitHub, Issues are on (problem
+reports welcome, no promise of replies) and pull requests are limited to
+collaborators.
 
 ## Design
 - **No kernel extension.** macFUSE isn't needed. `phone_dav.py` is a WebDAV
