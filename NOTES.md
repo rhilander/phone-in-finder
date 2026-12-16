@@ -16,8 +16,15 @@ OpenMTP.
   apps (Google Drive, Dropbox, Android File Transfer) don't interfere.
 - **Only `/sdcard`** is exposed (`--root` changes it). Android blocks
   `Android/data`.
-- **Safe writes.** Uploads stream through `adb shell cat >` and are checked by
-  size. A short write is deleted.
+- **Safe writes.** Uploads stream through `adb shell cat >` into a hidden
+  `.pixeldav-part-<name>` file next to the target, are checked by size, and
+  are only then renamed (`mv -f`) to the real name. A short or cut-off upload
+  is deleted, and an existing file with the same name is left untouched.
+  The `.pixeldav-part-` files are hidden from Finder. If the server or phone
+  dies mid-copy one can be left behind; it's safe to delete.
+- **Cut-off uploads are errors.** If the Mac's upload stream ends early
+  (connection dropped), the request fails instead of the partial data being
+  saved as if it were the whole file.
 - **Photos sees new files right away.** adb writes files straight to storage,
   which skips Android's media database (MediaStore), so Google Photos and
   Gallery wouldn't notice them until Android rescanned on its own or Photos
@@ -27,7 +34,16 @@ OpenMTP.
   path (`am broadcast ... -d file:///storage/emulated/0/...`). It runs on a
   background thread, batches bursts into one `adb shell` call about half a
   second after the last change, and ignores errors, so it never slows or fails
-  a copy. The broadcast is officially deprecated but still works on Android 16
+  a copy.
+- **Only finished files are scanned.** Finder copies a file in two steps: it
+  creates an empty placeholder, then uploads the real data. Scanning too early
+  let Google Photos register empty or half-written files, which could leave
+  its backup stuck with a few items left. Now a path is scanned only when no
+  upload to it is running and it has been left alone for 2 seconds
+  (`MediaScanner.QUIET`); empty placeholder uploads aren't scanned at all; and
+  hidden names (starting with `.`), Office `~$` lock files and temporary
+  names (`.tmp`, `.part`, `.partial`, `.crdownload`, `.download`, `.swp`) are
+  never scanned. The broadcast is officially deprecated but still works on Android 16
   (scrcpy uses it too); `cmd media_scanner` and the `scan_file` content call
   don't work across all versions. `--no-media-scan` turns it off.
 - **No Mac clutter on the phone.** Finder's `._*` and `.DS_Store` files are
@@ -78,7 +94,17 @@ folder.
   DELETE, LOCK, chunked uploads and junk-file handling.
 - Media scan: tested with a fake `adb`/`am` (correct commands, batching,
   junk files skipped, odd characters encoded).
+- Finished-files-only scanning and hidden-temp-file uploads: tested with a fake
+  `adb` that runs commands on a local folder. Empty placeholder not scanned;
+  slow uploads scanned once, about 2 s after they end; a second upload to the
+  same file holds the scan; temp and hidden names never scanned; `._*` and
+  `.DS_Store` never reach the phone; uploads dropped mid-way (Content-Length
+  and chunked) leave the old file intact and no leftovers.
 - **Not yet tested:** large copies on a real phone, and a fresh re-install
   after the "Phone" rename. Media scan on a real phone is untested: that
   Google Photos picks up copied photos without a restart, that deleted or
-  moved files leave Photos, and how it behaves on the older Pixel XL.
+  moved files leave Photos, and how it behaves on the older Pixel XL. Also
+  untested on a real phone: whether the "backup stuck with ~12 left" problem
+  is gone after the finished-files-only change (2026-12), and whether deleting
+  a whole folder clears its photos from Photos (only the folder path is
+  scanned, not each file inside it).
