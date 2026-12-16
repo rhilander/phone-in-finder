@@ -1,4 +1,4 @@
-PIXEL TO MAC TRANSFER - TROUBLESHOOTING
+PHONE IN FINDER - TROUBLESHOOTING
 
 WHERE IS IT?
 - Finder sidebar > Locations > "Phone.localhost".
@@ -9,18 +9,24 @@ WHERE IS IT?
   address. *.localhost always means "this Mac", so no settings are changed.
 
 IT WON'T CONNECT
-1. Unlock the Pixel.
+1. Unlock the phone.
 2. Use a data-capable USB cable (some cables only charge). Try another port.
 3. Pull down the notification "Charging this device via USB" and choose
    "File transfer".
 4. Tap ALLOW on the "Allow USB debugging?" pop-up (tick "Always allow").
    You should get a Mac notification asking for this.
 5. USB debugging must be on: Settings > About phone > tap "Build number"
-   7 times, then Settings > System > Developer options > USB debugging ON.
+   7 times (on some phones it's under "Software information"), then
+   Developer options (often in Settings > System) > USB debugging ON.
+   Some brands add extra switches in Developer options, for example a
+   second "USB debugging (Security settings)" option needed for copying TO
+   the phone. If browsing works but copying fails, look there.
 6. Unplug, wait 5 seconds, plug in again. Mounting takes a few seconds.
 7. Still nothing: restart the phone, then replug.
-8. Last resort: run "Uninstall Auto-Mount", then "Install Auto-Mount" again
-   (double-click the files in the pixel-to-mac-transfer folder).
+8. Last resort: uninstall, then install again (see the README).
+9. Only some Android phones have been tested (Google Pixel). Others may well
+   work, but this app isn't actively maintained, so you may need to fork it
+   and adjust it for your phone.
 
 FINDER FREEZES / SHOWS A STALE DRIVE
 - Unplug the phone, wait 10 seconds. It should unmount itself.
@@ -42,7 +48,8 @@ FILES
   stuck? Force-close Photos and reopen it. The app now only tells Photos about
   a file once it has fully arrived, so half-copied files shouldn't cause this
   any more. If a copy was interrupted, copy that file again.
-- Seeing a file starting with ".pixeldav-part-" on the phone? It's a copy that
+- Seeing a file starting with ".phonedav-part-" (or ".pixeldav-part-") on
+  the phone? It's a copy that
   was interrupted. It's safe to delete.
 - Google Drive, Dropbox, OneDrive and Android File Transfer do NOT interfere
   (that tip was for OpenMTP only).
@@ -50,43 +57,45 @@ FILES
 INSTALLER WON'T OPEN (after downloading from GitHub)
 - "You do not have appropriate access privileges": the scripts lost their
   "executable" setting. In Terminal, in the downloaded folder, run:
-    chmod +x pixel-to-mac-transfer *.command
+    chmod +x phone-in-finder *.command
 - "cannot be opened because it is from an unidentified developer":
   right-click the .command file > Open > Open. Or run, in that folder:
     xattr -dr com.apple.quarantine .
 - macOS asks about a background item / login item: allow it. That's the
   auto-mount watcher.
+- Or skip all of this by using the one-line Terminal installer in the README.
 - The installer downloads Google's adb (~15 MB) the first time, so it needs
   internet.
 
 IS IT RUNNING?
-- In the downloaded folder:  ./pixel-to-mac-transfer status
+- In the downloaded folder:  ./phone-in-finder status
   Shows "mounted" or "not mounted", plus the background watcher
-  (com.pixeltomac.transfer) if it's installed.
+  (com.phoneinfinder.watch) if it's installed.
 - Manual mode, without the watcher:
-    ./pixel-to-mac-transfer start   (add --readonly for safe mode)
-    ./pixel-to-mac-transfer stop
+    ./phone-in-finder start   (add --readonly for safe mode)
+    ./phone-in-finder stop
 
 "ADDRESS ALREADY IN USE" / SERVER WON'T START
 - An old copy of the server is still holding port 8765. Run
-  ./pixel-to-mac-transfer stop  (it kills any stray pixel_dav.py), or
-  run  pkill -f pixel_dav.py , then replug the phone.
+  ./phone-in-finder stop  (it kills any stray phone_dav.py), or
+  run  pkill -f phone_dav.py , then replug the phone.
 
 WHERE IT'S INSTALLED
-- Program: ~/Library/Application Support/Pixel to Mac Transfer/
+- Program: ~/Library/Application Support/Phone in Finder/
   (it runs from here, not Downloads, because macOS can stop background
   programs from reading the Downloads folder).
-- Login item: ~/Library/LaunchAgents/com.pixeltomac.transfer.plist
-- Old name "Pixel Finder": install and uninstall both remove its leftovers
-  (com.pixelfinder.watch and Application Support/PixelFinder).
-- After changing the code, run "Install Auto-Mount" again so the installed
-  copy is updated.
+- Login item: ~/Library/LaunchAgents/com.phoneinfinder.watch.plist
+- Old names "Pixel to Mac Transfer" and "Pixel Finder": install and
+  uninstall both remove their leftovers (com.pixeltomac.transfer,
+  com.pixelfinder.watch and their Application Support folders). Safe mode
+  carries over if it was on.
+- After changing the code, install again so the installed copy is updated.
 
 SAFE MODE (no changes allowed on the phone)
 - Create an empty file named "readonly" in:
-  ~/Library/Application Support/Pixel to Mac Transfer/   then replug the phone.
+  ~/Library/Application Support/Phone in Finder/   then replug the phone.
   Delete that file to turn it off.
 
 LOGS (if you need help)
-- ~/Library/Application Support/Pixel to Mac Transfer/watch.log
-- ~/Library/Application Support/Pixel to Mac Transfer/server.log
+- ~/Library/Application Support/Phone in Finder/watch.log
+- ~/Library/Application Support/Phone in Finder/server.log

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pixel_dav.py - expose an Android phone's storage to macOS Finder.
+phone_dav.py - expose an Android phone's storage to macOS Finder.
 
 A tiny WebDAV server (stdlib only) bound to 127.0.0.1. Finder mounts it as a
 normal volume ("Connect to Server"), giving browse / copy / edit / rename /
@@ -106,13 +106,15 @@ class LocalBackend(object):
 
 # Name used while an upload is still arriving. It starts with "." so Android
 # treats it as hidden, and the server hides it from Finder too.
-PART_PREFIX = ".pixeldav-part-"
+PART_PREFIX = ".phonedav-part-"
+# Older versions used this name; still hidden from Finder.
+OLD_PART_PREFIX = ".pixeldav-part-"
 # Names other programs use for half-finished downloads and safe-saves.
 TEMP_SUFFIXES = (".tmp", ".part", ".partial", ".crdownload", ".download", ".swp")
 
 
 def is_partial(path):
-    return posixpath.basename(path).startswith(PART_PREFIX)
+    return posixpath.basename(path).startswith((PART_PREFIX, OLD_PART_PREFIX))
 
 
 def part_path(path):
@@ -134,7 +136,7 @@ class MediaScanner(object):
     Files written with adb bypass MediaStore, so Google Photos and Gallery
     don't see them until Android rescans on its own. After each write, move or
     delete we ask the phone to scan that path with the MEDIA_SCANNER_SCAN_FILE
-    broadcast (works from old Pixels up to at least Android 16; scanning a
+    broadcast (works from old phones up to at least Android 16; scanning a
     deleted path drops it from the database). Paths are batched into one
     `adb shell` call and errors are ignored, so copies are never slowed or
     failed by this.
@@ -317,7 +319,7 @@ class AdbBackend(object):
             return None
 
     def write(self, p, chunks, total):
-        # Upload to a hidden ".pixeldav-part-" name first and only rename it to
+        # Upload to a hidden ".phonedav-part-" name first and only rename it to
         # the real name once every byte has arrived and the size checks out.
         # Photos never sees a half-written file, and if a copy fails or is
         # cancelled, an older file with the same name is left untouched.
@@ -489,7 +491,7 @@ def iso(t):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "PixelDAV/1.0"
+    server_version = "PhoneDAV/1.0"
     fs = None  # set at startup
     quiet = True
 
@@ -582,7 +584,7 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch(f)
 
     def _props(self, href, e, with_quota):
-        name = posixpath.basename(href.rstrip("/")) or "Pixel"
+        name = posixpath.basename(href.rstrip("/")) or "Phone"
         rt = "<D:collection/>" if e.is_dir else ""
         x = ["<D:response><D:href>%s</D:href><D:propstat><D:prop>" % escape(quote(href))]
         x.append("<D:displayname>%s</D:displayname>" % escape(name))
@@ -801,7 +803,7 @@ def main():
     else:
         adb = find_adb(a.adb)
         if not adb:
-            sys.exit("adb not found. Run: ./pixel-to-mac-transfer setup")
+            sys.exit("adb not found. Run: ./phone-in-finder setup")
         backend = AdbBackend(adb, a.root, a.serial, media_scan=not a.no_media_scan)
     Handler.fs = Fs(backend, a.readonly)
     Handler.quiet = not a.verbose
