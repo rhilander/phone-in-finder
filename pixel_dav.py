@@ -104,6 +104,30 @@ class LocalBackend(object):
         return u.total, u.free
 
 
+# Name used while an upload is still arriving. It starts with "." so Android
+# treats it as hidden, and the server hides it from Finder too.
+PART_PREFIX = ".pixeldav-part-"
+# Names other programs use for half-finished downloads and safe-saves.
+TEMP_SUFFIXES = (".tmp", ".part", ".partial", ".crdownload", ".download", ".swp")
+
+
+def is_partial(path):
+    return posixpath.basename(path).startswith(PART_PREFIX)
+
+
+def part_path(path):
+    d, n = posixpath.split(path)
+    return posixpath.join(d, PART_PREFIX + n)
+
+
+def scan_worthy(path):
+    """Only real, visible files are worth telling the phone about."""
+    n = posixpath.basename(path)
+    if not n or n.startswith(".") or n.startswith("~$"):
+        return False
+    return not n.lower().endswith(TEMP_SUFFIXES)
+
+
 class MediaScanner(object):
     """Tells Android's media database about files we changed, in the background.
 
@@ -114,14 +138,22 @@ class MediaScanner(object):
     deleted path drops it from the database). Paths are batched into one
     `adb shell` call and errors are ignored, so copies are never slowed or
     failed by this.
+
+    A path is only scanned once it is finished: no upload to it may still be
+    running (see begin/end), and it must have been left alone for QUIET
+    seconds. Finder first creates an empty placeholder and then uploads the
+    real data, so without this Photos could pick up an empty or half-written
+    file and get stuck trying to back it up. Hidden and temporary names are
+    never scanned.
     """
 
-    DELAY = 0.5  # gather a burst of changes into one adb call
+    QUIET = 2.0  # seconds a path must be left alone before it is scanned
     BATCH = 25
 
     def __init__(self, base):
         self.base = base  # callable -> adb command prefix
-        self.pending = []
+        self.pending = {}  # device path -> time of its last change
+        self.busy = {}     # device path -> number of uploads still running
         self.cond = threading.Condition()
         t = threading.Thread(target=self._run, name="media-scan")
         t.daemon = True
@@ -143,21 +175,53 @@ class MediaScanner(object):
                          " >/dev/null 2>&1" % shlex.quote(uri))
         return "; ".join(parts)
 
+    def begin(self, path):
+        """An upload to `path` has started: hold any scan of it."""
+        with self.cond:
+            self.busy[path] = self.busy.get(path, 0) + 1
+
+    def end(self, path):
+        with self.cond:
+            n = self.busy.get(path, 1) - 1
+            if n > 0:
+                self.busy[path] = n
+            else:
+                self.busy.pop(path, None)
+            self.cond.notify()
+
     def add(self, *paths):
+        now = time.time()
         with self.cond:
             for p in paths:
-                if p not in self.pending:
-                    self.pending.append(p)
+                if scan_worthy(p):
+                    self.pending[p] = now
             self.cond.notify()
+
+    def _take_ready(self):
+        """Called with the lock held. Returns (paths to scan now, seconds to wait)."""
+        now = time.time()
+        ready, wait = [], None
+        for p, t in self.pending.items():
+            if p in self.busy:
+                continue  # woken again by end()
+            left = self.QUIET - (now - t)
+            if left <= 0:
+                ready.append(p)
+            elif wait is None or left < wait:
+                wait = left
+        ready = ready[:self.BATCH]
+        for p in ready:
+            del self.pending[p]
+        return ready, wait
 
     def _run(self):
         while True:
             with self.cond:
-                while not self.pending:
-                    self.cond.wait()
-            time.sleep(self.DELAY)
-            with self.cond:
-                batch, self.pending = self.pending[:self.BATCH], self.pending[self.BATCH:]
+                while True:
+                    batch, wait = self._take_ready()
+                    if batch:
+                        break
+                    self.cond.wait(wait)
             try:
                 subprocess.run(self.base() + ["shell", self.command(batch)],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -245,26 +309,54 @@ class AdbBackend(object):
                 proc.kill()
             proc.wait()
 
-    def write(self, p, chunks, total):
-        dev = self._dev(p)
-        proc = subprocess.Popen(self._base() + ["shell", "cat > " + shlex.quote(dev)],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
-        sent = 0
+    def _size(self, dev):
+        rc, out, _ = self.sh("stat -c %s " + shlex.quote(dev))
         try:
-            for c in chunks:
-                proc.stdin.write(c)
-                sent += len(c)
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        proc.wait()
-        # Integrity check: never leave a silently truncated file on the phone.
-        e = self.stat(p)
-        if proc.returncode != 0 or e is None or e.size != sent:
-            self.sh("rm -f " + shlex.quote(dev))
-            raise FsError(507, "write incomplete (%s of %s bytes)" % (e.size if e else 0, sent))
-        self._scan(p)
+            return int(out.strip()) if rc == 0 else None
+        except ValueError:
+            return None
+
+    def write(self, p, chunks, total):
+        # Upload to a hidden ".pixeldav-part-" name first and only rename it to
+        # the real name once every byte has arrived and the size checks out.
+        # Photos never sees a half-written file, and if a copy fails or is
+        # cancelled, an older file with the same name is left untouched.
+        dev = self._dev(p)
+        tmp = part_path(dev)
+        if self.scanner:
+            self.scanner.begin(dev)
+        try:
+            proc = subprocess.Popen(self._base() + ["shell", "cat > " + shlex.quote(tmp)],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+            sent = 0
+            try:
+                for c in chunks:
+                    proc.stdin.write(c)
+                    sent += len(c)
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            except BaseException:
+                # The upload from the Mac stopped early: throw the piece away.
+                proc.kill()
+                proc.wait()
+                self.sh("rm -f " + shlex.quote(tmp))
+                raise
+            proc.wait()
+            # Integrity check: never leave a silently truncated file on the phone.
+            size = self._size(tmp)
+            if proc.returncode != 0 or size != sent:
+                self.sh("rm -f " + shlex.quote(tmp))
+                raise FsError(507, "write incomplete (%s of %s bytes)" % (size or 0, sent))
+            self._ok("mv -f %s %s" % (shlex.quote(tmp), shlex.quote(dev)), "save")
+        finally:
+            if self.scanner:
+                self.scanner.end(dev)
+        # Finder creates an empty placeholder before sending the real data;
+        # that one isn't worth indexing. The real upload that follows is.
+        if sent > 0:
+            self._scan(p)
 
     def mkdir(self, p):
         self._ok("mkdir " + shlex.quote(self._dev(p)), "mkdir")
@@ -333,6 +425,8 @@ class Fs(object):
         if is_junk(p):
             d = self.junk.get(p)
             return None if d is None else Entry(False, len(d), int(time.time()))
+        if is_partial(p):
+            return None
         parent = posixpath.dirname(p) or "/"
         with self.lock:
             hit = self.cache.get(parent)
@@ -341,7 +435,8 @@ class Fs(object):
         return self.b.stat(p)
 
     def listdir(self, p):
-        return [(n, e) for n, e in self._dirlist(p).items() if not is_junk(n)]
+        return [(n, e) for n, e in self._dirlist(p).items()
+                if not is_junk(n) and not is_partial(n)]
 
     def disk(self):
         if time.time() - self._disk[0] > 30:
@@ -425,10 +520,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def body_iter(self):
+        # Raises ConnectionResetError if the upload stops early, so a cut-off
+        # copy is never saved as if it were the whole file.
         te = self.headers.get("Transfer-Encoding", "").lower()
         if "chunked" in te:
             while True:
-                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                line = self.rfile.readline()
+                if not line:
+                    raise ConnectionResetError("upload cut short")
+                size = int(line.split(b";")[0].strip() or b"0", 16)
                 if size == 0:
                     while self.rfile.readline().strip():
                         pass
@@ -437,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
                 while left:
                     b = self.rfile.read(min(CHUNK, left))
                     if not b:
-                        return
+                        raise ConnectionResetError("upload cut short")
                     left -= len(b)
                     yield b
                 self.rfile.readline()
@@ -446,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
             while left:
                 b = self.rfile.read(min(CHUNK, left))
                 if not b:
-                    return
+                    raise ConnectionResetError("upload cut short")
                 left -= len(b)
                 yield b
 
