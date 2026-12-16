@@ -6,9 +6,10 @@ mounts by itself when you plug the phone in and unmounts when you unplug it.
 
 > **Tested on Google Pixel phones. Shared as-is and not actively maintained.**
 > Other Android phones may well work, since it only uses Android's standard
-> USB debugging, but they haven't been tested. Bug reports and feature
-> requests probably won't get an answer. Forks are welcome: if it doesn't
-> work on your phone, feel free to fork it and fix it for yourself.
+> USB debugging, but they haven't been tested. You're welcome to report
+> problems under Issues, but there's no promise of a reply or a fix. Pull
+> requests aren't accepted. Forks are welcome: if it doesn't work on your
+> phone, feel free to fork it and fix it for yourself.
 
 No kernel extension and no macFUSE. A small local WebDAV bridge
 (`phone_dav.py`, Python standard library only, listens on 127.0.0.1 only) is
