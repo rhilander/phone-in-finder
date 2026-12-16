@@ -4,12 +4,18 @@ Background for anyone changing the code. For user help, see
 `TROUBLESHOOTING.txt`.
 
 ## Goal
-View, copy, edit, rename and delete files on a Pixel directly in macOS
-Finder, mounting automatically on plug-in with no Terminal use. It replaces
-OpenMTP.
+View, copy, edit, rename and delete files on an Android phone directly in
+macOS Finder, mounting automatically on plug-in with no Terminal use. It
+replaces OpenMTP. Built and tested on Google Pixels.
+
+## Public release (2026-12)
+Shared free on GitHub under the MIT licence, as-is and not actively
+maintained. The aim is close to zero maintenance: no per-brand fixes, no
+promised support. People with other phones are invited to fork it. Only
+general changes that help every phone are made here.
 
 ## Design
-- **No kernel extension.** macFUSE isn't needed. `pixel_dav.py` is a WebDAV
+- **No kernel extension.** macFUSE isn't needed. `phone_dav.py` is a WebDAV
   server using only the Python standard library. It listens on
   127.0.0.1:8765, and Finder mounts it natively.
 - **adb, not MTP.** It reads and writes the phone over USB debugging, so MTP
@@ -17,10 +23,11 @@ OpenMTP.
 - **Only `/sdcard`** is exposed (`--root` changes it). Android blocks
   `Android/data`.
 - **Safe writes.** Uploads stream through `adb shell cat >` into a hidden
-  `.pixeldav-part-<name>` file next to the target, are checked by size, and
+  `.phonedav-part-<name>` file next to the target, are checked by size, and
   are only then renamed (`mv -f`) to the real name. A short or cut-off upload
   is deleted, and an existing file with the same name is left untouched.
-  The `.pixeldav-part-` files are hidden from Finder. If the server or phone
+  The `.phonedav-part-` files (and `.pixeldav-part-` from older versions)
+  are hidden from Finder. If the server or phone
   dies mid-copy one can be left behind; it's safe to delete.
 - **Cut-off uploads are errors.** If the Mac's upload stream ends early
   (connection dropped), the request fails instead of the partial data being
@@ -46,36 +53,56 @@ OpenMTP.
   never scanned. The broadcast is officially deprecated but still works on Android 16
   (scrcpy uses it too); `cmd media_scanner` and the `scan_file` content call
   don't work across all versions. `--no-media-scan` turns it off.
+- **Other Android phones.** Nothing is Pixel-specific: it uses `/sdcard`,
+  adb, and the phone's built-in `toybox` commands (`stat -c`, `find -exec +`,
+  `tail -c`, `head -c`, `df -k`), which have been standard since about
+  Android 7. Very old phones may lack some of them. Brand-specific quirks are
+  deliberately not handled here (left to forks).
 - **No Mac clutter on the phone.** Finder's `._*` and `.DS_Store` files are
   kept in RAM and never written to the phone.
 - **Caching.** Folder listings are cached for 3 seconds, and any change clears
   the cache.
 - **Deletes are permanent** because WebDAV has no Trash. A `readonly` flag file
   (or `--readonly`) blocks all changes.
-- **Testing without a phone.** `pixel_dav.py --local DIR` serves a local
+- **Testing without a phone.** `phone_dav.py --local DIR` serves a local
   folder through `LocalBackend` instead of `AdbBackend`.
 
 ## Files
-- `pixel_dav.py`: the server (`AdbBackend`, `LocalBackend`).
-- `pixel-to-mac-transfer`: the bash CLI:
+- `phone_dav.py`: the server (`AdbBackend`, `LocalBackend`).
+- `phone-in-finder`: the bash CLI:
   `setup | start [--readonly] | stop | status | watch | install | uninstall`.
-  `watch` polls `adb get-state` every 4 seconds, mounts on plug-in, unmounts
-  on unplug, and sends notifications.
-- `Install Auto-Mount.command` and `Uninstall Auto-Mount.command`:
+  `watch` polls `adb devices` every 4 seconds, mounts on plug-in, unmounts
+  on unplug, and sends notifications. It picks the first phone that is ready
+  and passes its serial to the server, so a second phone or an emulator
+  doesn't make adb fail with "more than one device".
+- `install.sh`: the one-line Terminal installer (`curl ... | bash`). It
+  downloads the repo ZIP from GitHub with curl, which doesn't set macOS's
+  quarantine flag, so Gatekeeper never warns (no Apple Developer account
+  needed). It checks for `python3` (Apple's Command Line Tools) first, then
+  runs `phone-in-finder install`. `bash -s uninstall` removes it.
+  `PHONE_IN_FINDER_REPO` / `PHONE_IN_FINDER_BRANCH` override the source, for
+  forks and testing.
+- `Install Phone in Finder.command` and `Uninstall Phone in Finder.command`:
   double-click wrappers for `install` and `uninstall`.
 - `vendor/` (not committed): Google's platform-tools, downloaded by `setup`.
 
 ## How install works
 `install` downloads adb if it's missing. It copies the program into
-`~/Library/Application Support/Pixel to Mac Transfer/` and registers the
-LaunchAgent `com.pixeltomac.transfer`, which runs `watch`. It runs from that
+`~/Library/Application Support/Phone in Finder/` and registers the
+LaunchAgent `com.phoneinfinder.watch`, which runs `watch`. It runs from that
 copy because macOS can block background programs from reading `~/Downloads`.
-It also removes the old `com.pixelfinder.watch` agent and the `PixelFinder`
-folder from the earlier name. Logs go to `watch.log` and `server.log` in that
+It also removes everything from the earlier names: the
+`com.pixeltomac.transfer` and `com.pixelfinder.watch` agents and the
+`Pixel to Mac Transfer` and `PixelFinder` folders. A `readonly` flag in the
+old folder is carried over. Logs go to `watch.log` and `server.log` in that
 folder.
 
 ## Decisions and history
-- Renamed from "Pixel Finder" to "Pixel to Mac Transfer".
+- Renamed from "Pixel Finder" to "Pixel to Mac Transfer", then (2026-12, for
+  the public release) to "Phone in Finder", keeping "Mac"/"Finder" in the
+  name because it is Mac-only. Files were renamed to `phone-in-finder`,
+  `phone_dav.py` and `install.sh`; the GitHub repo is meant to be renamed to
+  `phone-in-finder` (GitHub redirects the old address).
 - Mounted as `http://Phone.localhost:8765/`, so Finder shows
   "Phone.localhost". macOS resolves `*.localhost` to this Mac without any
   `/etc/hosts` change, but Finder always labels the volume with the host name.
@@ -83,10 +110,11 @@ folder.
   on request.
 - It shows under Locations in the Finder sidebar, not in the "Network" list.
 - Fixed: a stale server could hold the port. `stop_server` now also runs
-  `pkill -f pixel_dav.py`.
+  `pkill -f phone_dav.py` (and the old `pixel_dav.py`).
 - Repo setup: uploaded through the GitHub website, which dropped the
   `.gitignore` and the executable bits. Both were fixed afterwards. Commits use
-  the GitHub noreply address. No license for now.
+  the GitHub noreply address. MIT licence added for the public release, so
+  forks are allowed.
 
 ## Testing status
 - Tested on a real Pixel: it mounts and browses.
@@ -100,8 +128,9 @@ folder.
   same file holds the scan; temp and hidden names never scanned; `._*` and
   `.DS_Store` never reach the phone; uploads dropped mid-way (Content-Length
   and chunked) leave the old file intact and no leftovers.
-- **Not yet tested:** large copies on a real phone, and a fresh re-install
-  after the "Phone" rename. Media scan on a real phone is untested: that
+- **Not yet tested:** large copies on a real phone; the one-line installer
+  and the upgrade from "Pixel to Mac Transfer" to "Phone in Finder" on a real
+  Mac (both tested only with stand-ins for macOS tools); any non-Pixel phone. Media scan on a real phone is untested: that
   Google Photos picks up copied photos without a restart, that deleted or
   moved files leave Photos, and how it behaves on the older Pixel XL. Also
   untested on a real phone: whether the "backup stuck with ~12 left" problem
