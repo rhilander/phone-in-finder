@@ -62,8 +62,23 @@ collaborators.
   deliberately not handled here (left to forks).
 - **No Mac clutter on the phone.** Finder's `._*` and `.DS_Store` files are
   kept in RAM and never written to the phone.
-- **Caching.** Folder listings are cached for 3 seconds, and any change clears
-  the cache.
+- **Fast small commands.** Starting a new `adb shell` costs about 0.1-0.5 s,
+  and Finder sends dozens of small requests when it mounts the phone or opens
+  a folder. Running each one as its own `adb shell` made connecting slow and
+  could freeze Finder (2026-12). `ShellPool` keeps up to 4 `adb shell`
+  sessions open and sends short commands (stat, listings, mv, rm, df) down
+  them, each ending with a unique marker line that carries the exit code.
+  File reads and writes still use their own `adb exec-out` / `adb shell cat`.
+  If a session can't start or looks wrong (a phone that gives a terminal with
+  a prompt), it falls back to one `adb shell` per command.
+- **Caching.** Folder listings are cached for 15 seconds (was 3, which made
+  Finder fall back to asking about files one at a time), and any change made
+  through Finder clears the cache. Changes made on the phone itself show up
+  within 15 seconds. When Finder asks for the same folder several times at
+  once, the phone is only asked once. The top folder is listed as soon as the
+  server starts, before Finder asks.
+- **Slow requests are logged.** Any request taking 2 seconds or more is noted
+  in `server.log` as `slow: <method> <path> took <n>s`.
 - **Deletes are permanent** because WebDAV has no Trash. A `readonly` flag file
   (or `--readonly`) blocks all changes.
 - **Testing without a phone.** `phone_dav.py --local DIR` serves a local
@@ -73,8 +88,9 @@ collaborators.
 - `phone_dav.py`: the server (`AdbBackend`, `LocalBackend`).
 - `phone-in-finder`: the bash CLI:
   `setup | start [--readonly] | stop | status | watch | install | uninstall`.
-  `watch` polls `adb devices` every 4 seconds, mounts on plug-in, unmounts
-  on unplug, and sends notifications. It picks the first phone that is ready
+  `watch` polls `adb devices` every 2 seconds, mounts on plug-in, unmounts
+  on unplug, and sends notifications. It mounts as soon as the server
+  answers instead of after a fixed pause. It picks the first phone that is ready
   and passes its serial to the server, so a second phone or an emulator
   doesn't make adb fail with "more than one device".
 - `install.sh`: the one-line Terminal installer (`curl ... | bash`). It
@@ -130,7 +146,13 @@ folder.
   same file holds the scan; temp and hidden names never scanned; `._*` and
   `.DS_Store` never reach the phone; uploads dropped mid-way (Content-Length
   and chunked) leave the old file intact and no leftovers.
-- **Not yet tested:** large copies on a real phone; the one-line installer
+- Speed fix (2026-12): tested with a fake `adb` that adds 0.25 s to every
+  start. Listing a folder went from 0.5 s to under 0.02 s, and 40 one-file
+  lookups from 10.5 s to 0.2 s. Copy, range read, move, copy, delete,
+  mkdir and odd file names still work, and so does the fallback when a
+  session prints a prompt.
+- **Not yet tested:** the speed fix on a real phone and Mac;
+  large copies on a real phone; the one-line installer
   and the upgrade from "Pixel to Mac Transfer" to "Phone in Finder" on a real
   Mac (both tested only with stand-ins for macOS tools); any non-Pixel phone. Media scan on a real phone is untested: that
   Google Photos picks up copied photos without a restart, that deleted or

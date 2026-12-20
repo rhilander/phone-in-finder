@@ -14,12 +14,14 @@ import argparse
 import mimetypes
 import os
 import posixpath
+import select
 import shlex
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlsplit
@@ -232,12 +234,133 @@ class MediaScanner(object):
                 pass
 
 
+class ShellPool(object):
+    """A few long-lived `adb shell` sessions for short commands.
+
+    Starting a fresh `adb shell` costs roughly 0.1-0.5 s, and Finder sends
+    dozens of small requests when it mounts the phone or opens a folder, so
+    starting one per request made connecting slow and could freeze Finder.
+    Commands go down an already-open shell instead, ending with a unique
+    marker line that carries the exit code. Up to SIZE shells run at once, so
+    Finder's parallel requests don't queue behind each other. If a shell
+    can't be started, or looks wrong (very old phones give a terminal with
+    echo), callers fall back to one `adb shell` per command.
+    """
+
+    SIZE = 4
+
+    def __init__(self, base):
+        self.base = base
+        self.idle = []
+        self.count = 0
+        self.broken = False
+        self.cond = threading.Condition()
+
+    def _start(self):
+        p = subprocess.Popen(self.base() + ["shell"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        try:
+            rc, out = self._exec(p, "echo phonedav-ok", 15)
+        except Exception:
+            rc, out = None, ""
+        if rc != 0 or out != "phonedav-ok\n":
+            self._kill(p)
+            return None
+        return p
+
+    @staticmethod
+    def _kill(p):
+        try:
+            p.kill()
+            p.wait(timeout=5)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _exec(p, cmd, timeout):
+        mark = "__phonedav_%s__" % uuid.uuid4().hex
+        # Subshell so `cd` doesn't stick; stdin closed so nothing eats our
+        # input; stderr folded in so error messages reach the caller.
+        line = "( %s ) </dev/null 2>&1; printf '\\n%s %%d\\n' $?\n" % (cmd, mark)
+        p.stdin.write(line.encode("utf-8"))
+        p.stdin.flush()
+        end = ("\n" + mark + " ").encode()
+        buf = bytearray()
+        fd = p.stdout.fileno()
+        deadline = time.time() + timeout
+        while True:
+            i = buf.find(end)
+            if i >= 0:
+                j = buf.find(b"\n", i + len(end))
+                if j >= 0:
+                    rc = int(buf[i + len(end):j])
+                    return rc, buf[:i].decode("utf-8", "replace")
+            left = deadline - time.time()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if select.select([fd], [], [], left)[0]:
+                b = os.read(fd, 65536)
+                if not b:
+                    raise EOFError("adb shell closed")
+                buf += b
+
+    def _get(self):
+        with self.cond:
+            while True:
+                if self.broken:
+                    return None
+                if self.idle:
+                    return self.idle.pop()
+                if self.count < self.SIZE:
+                    self.count += 1
+                    break
+                self.cond.wait()
+        p = None
+        try:
+            p = self._start()
+        finally:
+            if p is None:
+                with self.cond:
+                    self.count -= 1
+                    if self.count == 0 and not self.idle:
+                        self.broken = True  # can't use shells on this phone
+                    self.cond.notify_all()
+        return p
+
+    def _put(self, p, ok):
+        with self.cond:
+            if ok:
+                self.idle.append(p)
+            else:
+                self.count -= 1
+            self.cond.notify_all()
+        if not ok:
+            self._kill(p)
+
+    def run(self, cmd, timeout=60):
+        """Returns (rc, output) or None if no shell is available."""
+        p = self._get()
+        if p is None:
+            return None
+        try:
+            rc, out = self._exec(p, cmd, timeout)
+        except subprocess.TimeoutExpired:
+            self._put(p, False)
+            raise
+        except Exception:
+            self._put(p, False)
+            return None
+        self._put(p, True)
+        return rc, out
+
+
 class AdbBackend(object):
     """Talks to the phone with `adb`. Every path is shell-quoted for the device."""
 
     def __init__(self, adb, root="/sdcard", serial=None, media_scan=True):
         self.adb, self.root, self.serial = adb, root.rstrip("/"), serial
         self.scanner = MediaScanner(self._base) if media_scan else None
+        self.shells = ShellPool(self._base)
 
     def _scan(self, *paths):
         if self.scanner:
@@ -250,6 +373,9 @@ class AdbBackend(object):
         return self.root + p if p != "/" else self.root + "/"
 
     def sh(self, cmd, timeout=60):
+        r = self.shells.run(cmd, timeout)
+        if r is not None:
+            return r[0], r[1], ""
         r = subprocess.run(self._base() + ["shell", cmd], stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=timeout)
         return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
@@ -283,7 +409,7 @@ class AdbBackend(object):
                % shlex.quote(self._dev(p)))
         rc, out, err = self.sh(cmd, timeout=120)
         if rc != 0 and not out:
-            raise FsError(500, err.strip())
+            raise FsError(500, (err or out).strip())
         res = []
         for line in out.splitlines():
             r = self._parse(line)
@@ -397,29 +523,50 @@ def is_junk(path):
 
 
 class Fs(object):
-    TTL = 3.0
+    # Folder listings are reused for this long. Every change made through
+    # Finder clears the cache at once, so this only delays changes made on the
+    # phone itself (a new photo shows up within TTL seconds). Short TTLs made
+    # Finder fall back to asking the phone about files one by one.
+    TTL = 15.0
 
     def __init__(self, backend, readonly=False):
         self.b, self.readonly = backend, readonly
         self.junk = {}
         self.cache = {}
+        self.loading = {}  # folder -> Event, while one request lists it
+        self.gen = 0       # bumped by invalidate(), so stale listings aren't stored
         self.lock = threading.Lock()
         self._disk = (0, None)
 
     def _dirlist(self, p):
-        now = time.time()
-        with self.lock:
-            hit = self.cache.get(p)
-            if hit and now - hit[0] < self.TTL:
-                return hit[1]
-        data = dict(self.b.listdir(p))
-        with self.lock:
-            self.cache[p] = (time.time(), data)
-        return data
+        # Finder often asks for the same folder several times at once. Only
+        # the first request lists it on the phone; the others wait for it.
+        while True:
+            with self.lock:
+                hit = self.cache.get(p)
+                if hit and time.time() - hit[0] < self.TTL:
+                    return hit[1]
+                ev = self.loading.get(p)
+                if ev is None:
+                    ev = self.loading[p] = threading.Event()
+                    gen = self.gen
+                    break
+            ev.wait(130)
+        try:
+            data = dict(self.b.listdir(p))
+            with self.lock:
+                if gen == self.gen:
+                    self.cache[p] = (time.time(), data)
+            return data
+        finally:
+            with self.lock:
+                self.loading.pop(p, None)
+            ev.set()
 
     def invalidate(self):
         with self.lock:
             self.cache.clear()
+            self.gen += 1
 
     def stat(self, p):
         if p == "/":
@@ -487,6 +634,9 @@ class Fs(object):
 # --------------------------------------------------------------------------
 def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+SLOW = 2.0  # requests slower than this are noted in server.log
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -557,6 +707,17 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def dispatch(self, fn):
+        t0 = time.time()
+        try:
+            self._dispatch(fn)
+        finally:
+            took = time.time() - t0
+            if took >= SLOW:
+                sys.stderr.write("%s slow: %s %s took %.1fs\n" % (
+                    time.strftime("%H:%M:%S"), self.command, unquote(self.path), took))
+                sys.stderr.flush()
+
+    def _dispatch(self, fn):
         try:
             fn()
         except FsError as e:
@@ -808,6 +969,16 @@ def main():
     Handler.fs = Fs(backend, a.readonly)
     Handler.quiet = not a.verbose
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+
+    def warm_up():
+        # Open the adb shells and list the top folder before Finder asks, so
+        # the drive appears quickly once it is mounted.
+        try:
+            Handler.fs.listdir("/")
+            Handler.fs.disk()
+        except Exception:
+            pass
+    threading.Thread(target=warm_up, daemon=True).start()
     srv.daemon_threads = True
     print("Serving on http://127.0.0.1:%d/  (%s%s)" % (
         a.port, a.local or ("phone:" + a.root), ", read-only" if a.readonly else ""), flush=True)
