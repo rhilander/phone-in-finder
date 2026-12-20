@@ -69,8 +69,12 @@ collaborators.
   sessions open and sends short commands (stat, listings, mv, rm, df) down
   them, each ending with a unique marker line that carries the exit code.
   File reads and writes still use their own `adb exec-out` / `adb shell cat`.
-  If a session can't start or looks wrong (a phone that gives a terminal with
-  a prompt), it falls back to one `adb shell` per command.
+  If a session looks wrong (a phone that gives a terminal with a prompt), it
+  falls back to one `adb shell` per command.
+- **Time limits on every phone command.** Short commands give up after 15 s
+  (listings 45 s, folder delete/copy/move 10 min), and read-only ones get one
+  more try on a fresh session. Before this, a command sent just as the USB
+  link dropped could hang for about 90 s and hold up the whole mount.
 - **Caching.** Folder listings are cached for 15 seconds (was 3, which made
   Finder fall back to asking about files one at a time), and any change made
   through Finder clears the cache. Changes made on the phone itself show up
@@ -90,7 +94,11 @@ collaborators.
   `setup | start [--readonly] | stop | status | watch | install | uninstall`.
   `watch` polls `adb devices` every 2 seconds, mounts on plug-in, unmounts
   on unplug, and sends notifications. It mounts as soon as the server
-  answers instead of after a fixed pause. It picks the first phone that is ready
+  answers instead of after a fixed pause. The mount runs in the background
+  (given up after 60 s) so the watcher keeps checking the phone meanwhile.
+  This matters because phones often drop off USB for a few seconds right
+  after plug-in while they switch USB mode (seen on a Pixel XL, 2026-12):
+  the half-finished mount is abandoned and redone once the phone is back. It picks the first phone that is ready
   and passes its serial to the server, so a second phone or an emulator
   doesn't make adb fail with "more than one device".
 - `install.sh`: the one-line Terminal installer (`curl ... | bash`). It
@@ -151,7 +159,13 @@ folder.
   lookups from 10.5 s to 0.2 s. Copy, range read, move, copy, delete,
   mkdir and odd file names still work, and so does the fallback when a
   session prints a prompt.
-- **Not yet tested:** the speed fix on a real phone and Mac;
+- Speed fix on a real Pixel XL and Mac (2026-12): once connected, a folder
+  listing took 0.13 s. Reconnecting still took 30+ s because the phone
+  dropped off USB about 6 s after plug-in and the server waited on the dead
+  link. Fixed with time limits and the background mount; tested with a fake
+  `adb` and fake macOS tools simulating that drop (mounted about 2 s after
+  the phone came back).
+- **Not yet tested:** the USB-drop fix on a real phone and Mac;
   large copies on a real phone; the one-line installer
   and the upgrade from "Pixel to Mac Transfer" to "Phone in Finder" on a real
   Mac (both tested only with stand-ins for macOS tools); any non-Pixel phone. Media scan on a real phone is untested: that

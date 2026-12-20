@@ -17,6 +17,7 @@ import posixpath
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -254,18 +255,28 @@ class ShellPool(object):
         self.idle = []
         self.count = 0
         self.broken = False
+        self.all = set()
         self.cond = threading.Condition()
 
     def _start(self):
         p = subprocess.Popen(self.base() + ["shell"], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         try:
-            rc, out = self._exec(p, "echo phonedav-ok", 15)
+            rc, out = self._exec(p, "echo phonedav-ok", 5)
         except Exception:
-            rc, out = None, ""
-        if rc != 0 or out != "phonedav-ok\n":
+            # No answer: most likely the USB link dropped (phones often
+            # reconnect a few seconds after being plugged in). Try again later.
             self._kill(p)
             return None
+        if rc != 0 or out != "phonedav-ok\n":
+            # The shell answered but looks wrong (very old phones give a
+            # terminal with a prompt and echo): never use shells here.
+            self._kill(p)
+            with self.cond:
+                self.broken = True
+            return None
+        with self.cond:
+            self.all.add(p)
         return p
 
     @staticmethod
@@ -322,8 +333,6 @@ class ShellPool(object):
             if p is None:
                 with self.cond:
                     self.count -= 1
-                    if self.count == 0 and not self.idle:
-                        self.broken = True  # can't use shells on this phone
                     self.cond.notify_all()
         return p
 
@@ -333,11 +342,21 @@ class ShellPool(object):
                 self.idle.append(p)
             else:
                 self.count -= 1
+                self.all.discard(p)
             self.cond.notify_all()
         if not ok:
             self._kill(p)
 
-    def run(self, cmd, timeout=60):
+    def close(self):
+        """Stops every shell (when the server is told to quit)."""
+        with self.cond:
+            shells, self.all, self.idle = list(self.all), set(), []
+            self.count = 0
+            self.broken = True
+        for p in shells:
+            self._kill(p)
+
+    def run(self, cmd, timeout=15):
         """Returns (rc, output) or None if no shell is available."""
         p = self._get()
         if p is None:
@@ -372,7 +391,18 @@ class AdbBackend(object):
     def _dev(self, p):
         return self.root + p if p != "/" else self.root + "/"
 
-    def sh(self, cmd, timeout=60):
+    def sh(self, cmd, timeout=15, retry=False):
+        """Runs a short command on the phone. Every call has a time limit, so
+        a USB link that drops mid-command can't hang Finder. Read-only
+        commands (retry=True) get one more try on a fresh connection."""
+        try:
+            return self._sh(cmd, timeout)
+        except subprocess.TimeoutExpired:
+            if not retry:
+                raise
+            return self._sh(cmd, timeout)
+
+    def _sh(self, cmd, timeout):
         r = self.shells.run(cmd, timeout)
         if r is not None:
             return r[0], r[1], ""
@@ -380,8 +410,8 @@ class AdbBackend(object):
                            stderr=subprocess.PIPE, timeout=timeout)
         return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
-    def _ok(self, cmd, what):
-        rc, out, err = self.sh(cmd)
+    def _ok(self, cmd, what, timeout=15):
+        rc, out, err = self.sh(cmd, timeout)
         if rc != 0:
             raise FsError(500, "%s failed: %s" % (what, (err or out).strip()))
 
@@ -398,7 +428,7 @@ class AdbBackend(object):
             return None
 
     def stat(self, p):
-        rc, out, _ = self.sh("stat -L -c '%F|%s|%Y|%n' " + shlex.quote(self._dev(p)))
+        rc, out, _ = self.sh("stat -L -c '%F|%s|%Y|%n' " + shlex.quote(self._dev(p)), retry=True)
         if rc != 0 or not out.strip():
             return None
         r = self._parse(out.splitlines()[0])
@@ -407,7 +437,7 @@ class AdbBackend(object):
     def listdir(self, p):
         cmd = ("cd %s && find . -mindepth 1 -maxdepth 1 -exec stat -L -c '%%F|%%s|%%Y|%%n' {} +"
                % shlex.quote(self._dev(p)))
-        rc, out, err = self.sh(cmd, timeout=120)
+        rc, out, err = self.sh(cmd, timeout=45, retry=True)
         if rc != 0 and not out:
             raise FsError(500, (err or out).strip())
         res = []
@@ -438,7 +468,7 @@ class AdbBackend(object):
             proc.wait()
 
     def _size(self, dev):
-        rc, out, _ = self.sh("stat -c %s " + shlex.quote(dev))
+        rc, out, _ = self.sh("stat -c %s " + shlex.quote(dev), retry=True)
         try:
             return int(out.strip()) if rc == 0 else None
         except ValueError:
@@ -490,19 +520,20 @@ class AdbBackend(object):
         self._ok("mkdir " + shlex.quote(self._dev(p)), "mkdir")
 
     def remove(self, p):
-        self._ok("rm -rf " + shlex.quote(self._dev(p)), "delete")
+        # Deleting or copying a big folder can take a while on the phone.
+        self._ok("rm -rf " + shlex.quote(self._dev(p)), "delete", 600)
         self._scan(p)
 
     def move(self, a, b):
-        self._ok("mv -f %s %s" % (shlex.quote(self._dev(a)), shlex.quote(self._dev(b))), "move")
+        self._ok("mv -f %s %s" % (shlex.quote(self._dev(a)), shlex.quote(self._dev(b))), "move", 600)
         self._scan(a, b)
 
     def copy(self, a, b):
-        self._ok("cp -r %s %s" % (shlex.quote(self._dev(a)), shlex.quote(self._dev(b))), "copy")
+        self._ok("cp -r %s %s" % (shlex.quote(self._dev(a)), shlex.quote(self._dev(b))), "copy", 600)
         self._scan(b)
 
     def disk(self):
-        rc, out, _ = self.sh("df -k " + shlex.quote(self.root + "/"))
+        rc, out, _ = self.sh("df -k " + shlex.quote(self.root + "/"), retry=True)
         try:
             f = out.strip().splitlines()[-1].split()
             return int(f[1]) * 1024, int(f[3]) * 1024
@@ -982,10 +1013,18 @@ def main():
     srv.daemon_threads = True
     print("Serving on http://127.0.0.1:%d/  (%s%s)" % (
         a.port, a.local or ("phone:" + a.root), ", read-only" if a.readonly else ""), flush=True)
+    def quit(*_):
+        raise KeyboardInterrupt
+    # `phone-in-finder` stops the server with SIGTERM; close the adb shells
+    # too, so none are left running.
+    signal.signal(signal.SIGTERM, quit)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        if isinstance(backend, AdbBackend):
+            backend.shells.close()
 
 
 if __name__ == "__main__":

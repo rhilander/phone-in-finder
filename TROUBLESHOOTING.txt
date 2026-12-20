@@ -35,6 +35,14 @@ FINDER FREEZES / SHOWS A STALE DRIVE
 - Slow requests are noted in server.log (in ~/Library/Application
   Support/Phone in Finder/) as "slow: ...". That file helps when reporting
   a problem.
+- Slow to connect after plugging in? Many phones switch USB mode a few
+  seconds after being plugged in, which briefly disconnects them. Setting
+  Developer options > Default USB configuration to "File transfer" can
+  avoid that.
+- Finder freezes on the phone? Check whether another app is reading lots
+  of files from the phone drive (for example a virtual machine, a photo
+  importer or an app you gave a folder on the phone to). Each file has to
+  come over USB, so that keeps the phone busy.
 - Unplug the phone, wait 10 seconds. It should unmount itself.
 - If not: right-click the phone in the sidebar > Eject (or Force Quit Finder
   from the Apple menu and relaunch it).
