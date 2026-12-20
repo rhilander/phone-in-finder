@@ -17,6 +17,7 @@ import posixpath
 import select
 import shlex
 import shutil
+import socket
 import signal
 import subprocess
 import sys
@@ -668,6 +669,15 @@ def iso(t):
 
 
 SLOW = 2.0  # requests slower than this are noted in server.log
+LOG_FIRST = 40  # how many requests after start-up are logged
+LOGGED = 0
+
+
+def note(msg):
+    t = time.time()
+    sys.stderr.write("%s.%d %s\n" % (time.strftime("%H:%M:%S", time.localtime(t)),
+                                     int(t * 10) % 10, msg))
+    sys.stderr.flush()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -737,12 +747,28 @@ class Handler(BaseHTTPRequestHandler):
         for _ in self.body_iter():
             pass
 
+    def parse_request(self):
+        ok = BaseHTTPRequestHandler.parse_request(self)
+        # The first requests after start-up are logged with times, so a
+        # mount that stalls shows which request it was waiting on.
+        global LOGGED
+        if LOGGED < LOG_FIRST:
+            LOGGED += 1
+            self._logged = True
+            note("-> %s %s %s [%s]" % (self.command, unquote(self.path or ""),
+                                         self.request_version,
+                                         self.headers.get("Depth", "") if ok else "bad"))
+        return ok
+
     def dispatch(self, fn):
         t0 = time.time()
         try:
             self._dispatch(fn)
         finally:
             took = time.time() - t0
+            if getattr(self, "_logged", False):
+                note("<- %s %s done in %.2fs" % (self.command, unquote(self.path), took))
+                self._logged = False
             if took >= SLOW:
                 sys.stderr.write("%s slow: %s %s took %.1fs\n" % (
                     time.strftime("%H:%M:%S"), self.command, unquote(self.path), took))
@@ -1000,6 +1026,19 @@ def main():
     Handler.fs = Fs(backend, a.readonly)
     Handler.quiet = not a.verbose
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    srv.daemon_threads = True
+    # Phone.localhost resolves to both ::1 (IPv6) and 127.0.0.1. macOS tries
+    # ::1 first; answer there too rather than making it fall back, which
+    # coincided with its first mount request stalling for the kernel's full
+    # 90 s timeout. Only this Mac can reach ::1. Skipped if IPv6 is off.
+    try:
+        class V6Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+        srv6 = V6Server(("::1", a.port), Handler)
+        srv6.daemon_threads = True
+        threading.Thread(target=srv6.serve_forever, daemon=True).start()
+    except (OSError, AttributeError):
+        pass
 
     def warm_up():
         # Open the adb shells and list the top folder before Finder asks, so
@@ -1010,7 +1049,6 @@ def main():
         except Exception:
             pass
     threading.Thread(target=warm_up, daemon=True).start()
-    srv.daemon_threads = True
     print("Serving on http://127.0.0.1:%d/  (%s%s)" % (
         a.port, a.local or ("phone:" + a.root), ", read-only" if a.readonly else ""), flush=True)
     def quit(*_):
