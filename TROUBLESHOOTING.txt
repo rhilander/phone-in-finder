@@ -28,6 +28,12 @@ IT WON'T CONNECT
    work, but this app isn't actively maintained, so you may need to fork it
    and adjust it for your phone.
 
+"UNSECURED CONNECTION" OR A NAME/PASSWORD BOX
+- Safe: the connection never leaves your Mac and no password is used.
+  Click Connect, then choose Guest. Never type your Mac password there.
+- It means Finder tried to mount while the phone wasn't answering. Current
+  versions wait for the phone first; if you see it, reinstall to update.
+
 FINDER FREEZES / SHOWS A STALE DRIVE
 - Connecting should take a few seconds after the phone is unlocked, and
   folders should open in a second or two (very large folders, like a

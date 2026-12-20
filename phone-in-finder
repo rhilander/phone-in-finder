@@ -74,8 +74,23 @@ start_server() {
 # Ask macOS to mount the drive. Blocks until Finder has mounted it or given up.
 mount_volume() { osascript -e "mount volume \"http://Phone.localhost:$PORT/\"" >/dev/null 2>&1; }
 
+# Mount only once the phone really answers (the server can list its top
+# folder). If Finder is asked to mount while the phone isn't answering, for
+# example during the USB drop many phones do right after plug-in, macOS
+# treats the failure as a login problem and shows "Unsecured Connection" and
+# name/password boxes. Gives up after about a minute.
+mount_when_ready() {
+  local i code
+  for i in $(seq 12); do
+    code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' -X PROPFIND -H 'Depth: 1' "http://127.0.0.1:$PORT/")"
+    [ "$code" = "207" ] && { mount_volume; return; }
+    sleep 1
+  done
+  return 1
+}
+
 # Start server + mount for phone serial $1. Returns 0 on success.
-do_mount() { start_server "$@" && mount_volume; }
+do_mount() { start_server "$@" && mount_when_ready; }
 
 start() {
   local ADB; ADB="$(find_adb)"
@@ -97,7 +112,7 @@ stop() { unmount_all; stop_server; echo "Stopped."; }
 # back, instead of waiting on the dead connection.
 MOUNT_PID=""
 cancel_mount() {
-  [ -n "$MOUNT_PID" ] && kill "$MOUNT_PID" 2>/dev/null
+  [ -n "$MOUNT_PID" ] && { pkill -P "$MOUNT_PID" 2>/dev/null; kill "$MOUNT_PID" 2>/dev/null; }
   MOUNT_PID=""
 }
 
@@ -115,7 +130,7 @@ watch() {
       fi
       if [ "$state" = "device" ]; then
         if start_server "$serial"; then
-          mount_volume & MOUNT_PID=$!; started=$SECONDS
+          mount_when_ready & MOUNT_PID=$!; started=$SECONDS
         else
           notify "Connected, but mounting failed. See TROUBLESHOOTING.txt."
         fi
@@ -132,7 +147,7 @@ watch() {
         wait "$MOUNT_PID" 2>/dev/null; MOUNT_PID=""; started=0
         if is_mounted; then notify "Connected. Your phone is under Locations in the Finder sidebar."
         else notify "Connected, but mounting failed. See TROUBLESHOOTING.txt."; fi
-      elif [ $((SECONDS - started)) -ge 60 ]; then
+      elif [ $((SECONDS - started)) -ge 90 ]; then
         cancel_mount; started=0
         notify "Mounting is taking too long. Unplug the phone and plug it in again."
       fi

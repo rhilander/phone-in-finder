@@ -98,7 +98,11 @@ collaborators.
   (given up after 60 s) so the watcher keeps checking the phone meanwhile.
   This matters because phones often drop off USB for a few seconds right
   after plug-in while they switch USB mode (seen on a Pixel XL, 2026-12):
-  the half-finished mount is abandoned and redone once the phone is back. It picks the first phone that is ready
+  the half-finished mount is abandoned and redone once the phone is back.
+  Finder is only asked to mount once the server can list the phone's top
+  folder. Asking it while the phone wasn't answering made macOS treat the
+  failure as a login problem and show "Unsecured Connection" and
+  name/password boxes (seen on a real Mac, 2026-12). It picks the first phone that is ready
   and passes its serial to the server, so a second phone or an emulator
   doesn't make adb fail with "more than one device".
 - `install.sh`: the one-line Terminal installer (`curl ... | bash`). It
