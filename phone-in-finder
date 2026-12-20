@@ -51,25 +51,31 @@ unmount_all() {
   mount_points | while read -r v; do diskutil unmount force "$v" >/dev/null 2>&1; done
 }
 
-# Start server + mount for phone serial $1. Returns 0 on success.
-do_mount() {
+# Start the server for phone serial $1 and wait until it answers.
+# Returns 0 on success.
+start_server() {
   local ADB; ADB="$(find_adb)"; [ -z "$ADB" ] && return 2
   local serial="$1"; shift
   stop_server
   local extra=""; [ -f "$HERE/readonly" ] && extra="--readonly"
   nohup python3 "$HERE/phone_dav.py" --adb "$ADB" --serial "$serial" --port $PORT $extra "$@" >"$LOG" 2>&1 &
   echo $! > "$PIDFILE"
-  # Mount as soon as the server answers (usually well under a second),
+  # Go on as soon as the server answers (usually well under a second),
   # instead of always waiting a fixed time. Give up after about 10 seconds.
   local i
   for i in $(seq 50); do
     kill -0 "$(cat "$PIDFILE")" 2>/dev/null || return 1
-    curl -s -o /dev/null -m 2 -X OPTIONS "http://127.0.0.1:$PORT/" && break
+    curl -s -o /dev/null -m 2 -X OPTIONS "http://127.0.0.1:$PORT/" && return 0
     sleep 0.2
   done
-  URL="http://Phone.localhost:$PORT/"
-  osascript -e "mount volume \"$URL\"" >/dev/null 2>&1
+  return 1
 }
+
+# Ask macOS to mount the drive. Blocks until Finder has mounted it or given up.
+mount_volume() { osascript -e "mount volume \"http://Phone.localhost:$PORT/\"" >/dev/null 2>&1; }
+
+# Start server + mount for phone serial $1. Returns 0 on success.
+do_mount() { start_server "$@" && mount_volume; }
 
 start() {
   local ADB; ADB="$(find_adb)"
@@ -84,18 +90,35 @@ start() {
 stop() { unmount_all; stop_server; echo "Stopped."; }
 
 # Background watcher: mount on plug-in, unmount on unplug.
+# The mount runs in the background so the watcher keeps checking the phone
+# while Finder mounts it. Many phones drop off USB for a few seconds right
+# after being plugged in (while they switch USB mode). When that happens
+# the half-finished mount is abandoned and started again once the phone is
+# back, instead of waiting on the dead connection.
+MOUNT_PID=""
+cancel_mount() {
+  [ -n "$MOUNT_PID" ] && kill "$MOUNT_PID" 2>/dev/null
+  MOUNT_PID=""
+}
+
 watch() {
-  local ADB last="" now state serial
+  local ADB last="" now state serial started=0
   ADB="$(find_adb)"; [ -z "$ADB" ] && { echo "adb missing"; exit 1; }
   "$ADB" start-server >/dev/null 2>&1
   while true; do
     now="$(phone_state "$ADB")"
     if [ "$now" != "$last" ]; then
       read -r state serial <<< "$now"
-      [ "${last%% *}" = "device" ] && { unmount_all; stop_server; [ "$state" = "device" ] || notify "Disconnected."; }
+      if [ "${last%% *}" = "device" ]; then
+        cancel_mount; unmount_all; stop_server
+        [ "$state" = "device" ] || [ "$state" = "none" -a "$started" -gt 0 ] || notify "Disconnected."
+      fi
       if [ "$state" = "device" ]; then
-        if do_mount "$serial"; then notify "Connected. Your phone is under Locations in the Finder sidebar."
-        else notify "Connected, but mounting failed. See TROUBLESHOOTING.txt."; fi
+        if start_server "$serial"; then
+          mount_volume & MOUNT_PID=$!; started=$SECONDS
+        else
+          notify "Connected, but mounting failed. See TROUBLESHOOTING.txt."
+        fi
       else
         case "$state" in
           unauthorized) notify "Unlock your phone and tap Allow on its USB debugging prompt.";;
@@ -103,6 +126,16 @@ watch() {
         esac
       fi
       last="$now"
+    fi
+    if [ -n "$MOUNT_PID" ]; then
+      if ! kill -0 "$MOUNT_PID" 2>/dev/null; then
+        wait "$MOUNT_PID" 2>/dev/null; MOUNT_PID=""; started=0
+        if is_mounted; then notify "Connected. Your phone is under Locations in the Finder sidebar."
+        else notify "Connected, but mounting failed. See TROUBLESHOOTING.txt."; fi
+      elif [ $((SECONDS - started)) -ge 60 ]; then
+        cancel_mount; started=0
+        notify "Mounting is taking too long. Unplug the phone and plug it in again."
+      fi
     fi
     sleep 2
   done
