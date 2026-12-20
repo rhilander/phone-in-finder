@@ -25,6 +25,10 @@ you can't find something.
 2. Open **Developer options**. It's usually in **Settings > System**, or at
    the bottom of the main Settings list.
 3. Turn on **USB debugging**.
+4. Still in Developer options, set **Default USB configuration** to
+   **File transfer**. Otherwise many phones switch USB mode a few seconds
+   after being plugged in, which briefly disconnects them and makes
+   connecting slower.
 
 ## 2. Install on the Mac
 Open **Terminal** (in Applications > Utilities), paste this line and press
