@@ -82,7 +82,16 @@ collaborators.
   once, the phone is only asked once. The top folder is listed as soon as the
   server starts, before Finder asks.
 - **Slow requests are logged.** Any request taking 2 seconds or more is noted
-  in `server.log` as `slow: <method> <path> took <n>s`.
+  in `server.log` as `slow: <method> <path> took <n>s`. The first 40 requests after
+  start-up are also logged with start (`->`) and finish (`<-`) times, so a
+  stalled mount shows which request it was waiting on.
+- **Listens on ::1 too.** `Phone.localhost` resolves to ::1 and 127.0.0.1,
+  and macOS tries ::1 first. On a real Mac (2026-12) every mount took exactly
+  90 s: the kernel's WebDAV client was refused on ::1, fell back to
+  127.0.0.1, and its first request then got no reply until the kernel's 90 s
+  timeout (`webdav_sendmsg: sock_receive() timeout`). The server now also
+  listens on ::1 (still this Mac only). Whether this fixes the 90 s is
+  untested; the request log above is there to find out.
 - **Deletes are permanent** because WebDAV has no Trash. A `readonly` flag file
   (or `--readonly`) blocks all changes.
 - **Testing without a phone.** `phone_dav.py --local DIR` serves a local
