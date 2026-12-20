@@ -58,8 +58,15 @@ do_mount() {
   stop_server
   local extra=""; [ -f "$HERE/readonly" ] && extra="--readonly"
   nohup python3 "$HERE/phone_dav.py" --adb "$ADB" --serial "$serial" --port $PORT $extra "$@" >"$LOG" 2>&1 &
-  echo $! > "$PIDFILE"; sleep 1
-  kill -0 "$(cat "$PIDFILE")" 2>/dev/null || return 1
+  echo $! > "$PIDFILE"
+  # Mount as soon as the server answers (usually well under a second),
+  # instead of always waiting a fixed time. Give up after about 10 seconds.
+  local i
+  for i in $(seq 50); do
+    kill -0 "$(cat "$PIDFILE")" 2>/dev/null || return 1
+    curl -s -o /dev/null -m 2 -X OPTIONS "http://127.0.0.1:$PORT/" && break
+    sleep 0.2
+  done
   URL="http://Phone.localhost:$PORT/"
   osascript -e "mount volume \"$URL\"" >/dev/null 2>&1
 }
@@ -97,7 +104,7 @@ watch() {
       fi
       last="$now"
     fi
-    sleep 4
+    sleep 2
   done
 }
 
