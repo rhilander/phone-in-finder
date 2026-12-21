@@ -155,9 +155,9 @@ folder.
   Phone http://localhost:8765/ <dir>` directly mounted in 0.3 s with a fast
   first listing. Normal users can't create folders in `/Volumes`, so the
   mount point is `~/Library/Application Support/Phone in Finder/Phone`
-  (removed again on unmount); Finder shows the volume as "Phone". Whether it
-  appears in the Finder sidebar from there was still to be confirmed on a
-  real Mac.
+  (removed again on unmount); Finder shows the volume as "Phone". Confirmed on
+  the real Mac (Pixel XL, 2026-12-21): the drive appears almost straight
+  away after plug-in, instead of after 90 s.
 - It shows under Locations in the Finder sidebar, not in the "Network" list.
 - Fixed: a stale server could hold the port. `stop_server` now also runs
   `pkill -f phone_dav.py` (and the old `pixel_dav.py`).
