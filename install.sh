@@ -59,8 +59,9 @@ All set. If macOS asks about a background item, allow it.
 
 Next, on your phone:
   1. Turn on USB debugging (see the README if you haven't done this yet).
-  2. Plug the phone into your Mac and unlock it.
-  3. Tap "Allow" on the "Allow USB debugging?" prompt.
+  2. In Developer options, set "Default USB configuration" to "File transfer".
+  3. Plug the phone into your Mac and unlock it.
+  4. Tap "Allow" on the "Allow USB debugging?" prompt.
 
-Your phone then appears in Finder's sidebar under Locations as "Phone.localhost".
+Your phone then appears in Finder's sidebar under Locations as "Phone".
 DONE
