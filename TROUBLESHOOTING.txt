@@ -1,12 +1,15 @@
 PHONE IN FINDER - TROUBLESHOOTING
 
 WHERE IS IT?
-- Finder sidebar > Locations > "Phone.localhost".
+- Finder sidebar > Locations > "Phone".
 - Not in the sidebar? Finder > Settings > Sidebar > tick "Connected servers".
 - Or: Finder > Go > Computer (Shift-Cmd-C).
+- It is mounted at ~/Library/Application Support/Phone in Finder/Phone
+  (normal users can't add drives under /Volumes).
 - It does NOT appear in Finder's "Network" list. That's normal.
-- Why "Phone.localhost"? Finder always names web-style drives after their
-  address. *.localhost always means "this Mac", so no settings are changed.
+- Don't add folders on the phone to the Finder sidebar, or give them to
+  other apps. While the phone is unplugged they keep trying to reach it,
+  which can slow down or freeze connecting. Add the "Phone" drive itself.
 
 IT WON'T CONNECT
 1. Unlock the phone.
@@ -30,9 +33,11 @@ IT WON'T CONNECT
 
 "UNSECURED CONNECTION" OR A NAME/PASSWORD BOX
 - Safe: the connection never leaves your Mac and no password is used.
-  Click Connect, then choose Guest. Never type your Mac password there.
-- It means Finder tried to mount while the phone wasn't answering. Current
-  versions wait for the phone first; if you see it, reinstall to update.
+  Click Cancel. Never type your Mac password there.
+- Current versions never cause it. Older versions (and sidebar shortcuts to
+  "Phone.localhost") went through macOS's usual "Connect to Server" step,
+  which shows these boxes. Reinstall to update, and remove any old
+  Phone.localhost shortcuts from the sidebar.
 
 FINDER FREEZES / SHOWS A STALE DRIVE
 - Connecting should take a few seconds after the phone is unlocked, and

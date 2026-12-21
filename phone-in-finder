@@ -8,6 +8,10 @@ PIDFILE="$HERE/.server.pid"
 LOG="$HERE/server.log"
 APP="$HOME/Library/Application Support/$NAME"
 LABEL="com.phoneinfinder.watch"
+VOLNAME="Phone"
+# Where the drive is mounted. Normal users can't create folders in /Volumes,
+# so it lives in the app's own folder; Finder still lists it as "Phone".
+MNT="$APP/$VOLNAME"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 notify() { osascript -e "display notification \"$1\" with title \"$NAME\"" >/dev/null 2>&1; }
@@ -48,7 +52,10 @@ stop_server() {
 }
 
 unmount_all() {
-  mount_points | while read -r v; do diskutil unmount force "$v" >/dev/null 2>&1; done
+  mount_points | while read -r v; do
+    diskutil unmount force "$v" >/dev/null 2>&1 || umount -f "$v" >/dev/null 2>&1
+  done
+  rmdir "$MNT" 2>/dev/null   # only removes it if empty (not mounted)
 }
 
 # Start the server for phone serial $1 and wait until it answers.
@@ -72,7 +79,16 @@ start_server() {
 }
 
 # Ask macOS to mount the drive. Blocks until Finder has mounted it or given up.
-mount_volume() { osascript -e "mount volume \"http://Phone.localhost:$PORT/\"" >/dev/null 2>&1; }
+# Mounts with mount_webdav directly. The usual macOS way (osascript "mount
+# volume", which goes through NetFS) made every mount wait exactly 90 s on a
+# real Mac and could show "Unsecured Connection" and name/password boxes;
+# mount_webdav took 0.3 s. -s: never send a password unencrypted (none is
+# used anyway). -S: never show a dialog, and unmount at once if the server
+# stops answering. -v: the name Finder shows.
+mount_volume() {
+  mkdir -p "$MNT" || return 1
+  "${MOUNT_WEBDAV:-/sbin/mount_webdav}" -s -S -v "$VOLNAME" "http://localhost:$PORT/" "$MNT" >/dev/null 2>&1
+}
 
 # Mount only once the phone really answers (the server can list its top
 # folder). If Finder is asked to mount while the phone isn't answering, for
@@ -99,7 +115,7 @@ start() {
   local state serial
   read -r state serial <<< "$(phone_state "$ADB")"
   [ "$state" != "device" ] && { echo "Phone not ready ($state). See TROUBLESHOOTING.txt"; exit 1; }
-  do_mount "$serial" "$@" && echo "Mounted. Look for Phone.localhost under Locations in the Finder sidebar." || echo "Failed - see $LOG"
+  do_mount "$serial" "$@" && echo "Mounted. Look for $VOLNAME under Locations in the Finder sidebar." || echo "Failed - see $LOG"
 }
 
 stop() { unmount_all; stop_server; echo "Stopped."; }

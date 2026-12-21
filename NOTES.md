@@ -142,11 +142,22 @@ folder.
   name because it is Mac-only. Files were renamed to `phone-in-finder`,
   `phone_dav.py` and `install.sh`; the GitHub repo is meant to be renamed to
   `phone-in-finder` (GitHub redirects the old address).
-- Mounted as `http://Phone.localhost:8765/`, so Finder shows
-  "Phone.localhost". macOS resolves `*.localhost` to this Mac without any
-  `/etc/hosts` change, but Finder always labels the volume with the host name.
-  A lookup that named the drive after the phone model was added, then removed
-  on request.
+- Until 2026-12 it was mounted with `osascript "mount volume"` as
+  `http://Phone.localhost:8765/`, so Finder showed "Phone.localhost". A lookup
+  that named the drive after the phone model was added, then removed on
+  request.
+- **Mounted with `mount_webdav` (2026-12).** On a real Mac every mount via
+  `mount volume` (NetFS) took exactly 90 s: the volume appeared in the mount
+  table at once, but its first statfs timed out in the kernel
+  (`webdav_sendmsg: sock_receive() timeout. vnop: 15`) while the server sat
+  idle, and Finder hung meanwhile. NetFS could also show "Unsecured
+  Connection" and name/password boxes. Calling `/sbin/mount_webdav -s -S -v
+  Phone http://localhost:8765/ <dir>` directly mounted in 0.3 s with a fast
+  first listing. Normal users can't create folders in `/Volumes`, so the
+  mount point is `~/Library/Application Support/Phone in Finder/Phone`
+  (removed again on unmount); Finder shows the volume as "Phone". Whether it
+  appears in the Finder sidebar from there was still to be confirmed on a
+  real Mac.
 - It shows under Locations in the Finder sidebar, not in the "Network" list.
 - Fixed: a stale server could hold the port. `stop_server` now also runs
   `pkill -f phone_dav.py` (and the old `pixel_dav.py`).
