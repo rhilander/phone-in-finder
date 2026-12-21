@@ -53,8 +53,7 @@ Unlock it, and tap **Allow** on the "Allow USB debugging?" prompt (tick
 is for, choose **File transfer**.
 
 The phone appears in Finder's sidebar under **Locations** as
-**Phone.localhost**. (Finder names this kind of drive after its address. It
-won't show in the "Network" list.)
+**Phone**. (It won't show in the "Network" list.)
 
 ## Uninstall
 
