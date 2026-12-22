@@ -701,7 +701,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._norm(self.path)
 
     def reply(self, code, body=b"", headers=None, ctype=None):
-        # 404 is normal (Finder asks about files that don't exist yet).
+        # Every change is logged, so a copy that goes wrong shows where it
+        # stopped. 404 is normal (Finder asks about files that don't exist).
+        if code < 400 and self.command in ("PUT", "MKCOL", "MOVE", "COPY", "DELETE"):
+            note("%s %s -> %d" % (self.command, unquote(self.path), code))
         if code >= 400 and code != 404:
             note("failed: %s %s -> %d %s" % (self.command, unquote(self.path), code,
                                              body.decode("utf-8", "replace")))
@@ -802,6 +805,7 @@ class Handler(BaseHTTPRequestHandler):
             self.drain_safe()
             self.reply(e.status, str(e).encode(), ctype="text/plain")
         except (BrokenPipeError, ConnectionResetError):
+            note("cut off by the Mac: %s %s" % (self.command, unquote(self.path)))
             self.close_connection = True
         except Exception as e:  # noqa
             self.drain_safe()
@@ -911,6 +915,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(chunk)
             sent += len(chunk)
         if sent != total:  # promised more than we delivered: drop the connection
+            note("failed: GET %s sent %d of %d bytes" % (p, sent, total))
             self.close_connection = True
 
     def do_GET(self):
@@ -1016,6 +1021,19 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64  # the default of 5 can turn away bursts
+
+    def get_request(self):
+        try:
+            return ThreadingHTTPServer.get_request(self)
+        except OSError as e:  # e.g. too many open files; otherwise silent
+            note("failed: new connection: %s" % e)
+            time.sleep(0.2)
+            raise
+
+    def handle_error(self, request, client_address):
+        # The Mac dropping a connection it no longer needs is normal.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            ThreadingHTTPServer.handle_error(self, request, client_address)
 
 
 class V6Server(Server):

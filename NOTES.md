@@ -97,8 +97,8 @@ collaborators.
   tried to read the upload a second time and hung; and connections left open
   were never closed, so past macOS's limit of 256 open files uploads failed
   with error 500. Now the error is sent at once, connections unused for 60 s
-  are closed, and the limit is raised to 1024. Failed requests are logged in
-  `server.log` as `failed: ...`, and the log from before the last reconnect
+  are closed, and the limit is raised to 1024. Every change and every
+  failed request (`failed: ...`) is logged in `server.log`, and the log from before the last reconnect
   is kept as `server.old.log`. Whether either fault caused the error seen on
   a real Mac when copying about 73 files is not yet confirmed.
 - **Deletes are permanent** because WebDAV has no Trash. A `readonly` flag file
