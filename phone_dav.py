@@ -671,6 +671,7 @@ def iso(t):
 SLOW = 2.0  # requests slower than this are noted in server.log
 LOG_FIRST = 40  # how many requests after start-up are logged
 LOGGED = 0
+IDLE = 60  # seconds an unused connection is kept open
 
 
 def note(msg):
@@ -700,6 +701,13 @@ class Handler(BaseHTTPRequestHandler):
         return self._norm(self.path)
 
     def reply(self, code, body=b"", headers=None, ctype=None):
+        # Every change is logged, so a copy that goes wrong shows where it
+        # stopped. 404 is normal (Finder asks about files that don't exist).
+        if code < 400 and self.command in ("PUT", "MKCOL", "MOVE", "COPY", "DELETE"):
+            note("%s %s -> %d" % (self.command, unquote(self.path), code))
+        if code >= 400 and code != 404:
+            note("failed: %s %s -> %d %s" % (self.command, unquote(self.path), code,
+                                             body.decode("utf-8", "replace")))
         self.send_response(code)
         self.send_header("Content-Length", str(len(body)))
         if ctype:
@@ -743,11 +751,27 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(b)
                 yield b
 
+    def body(self):
+        # One iterator per request, so drain() after a failed upload reads
+        # only what is left. Starting over would wait for bytes that never
+        # come, and Finder would hang instead of hearing about the error.
+        if self._body is None:
+            self._body = self.body_iter()
+        return self._body
+
     def drain(self):
-        for _ in self.body_iter():
+        for _ in self.body():
             pass
 
+    def handle_one_request(self):
+        # Drop connections nobody uses; each one holds a thread and an open
+        # file. Only the wait between requests is limited, never a transfer.
+        self.connection.settimeout(IDLE)
+        BaseHTTPRequestHandler.handle_one_request(self)
+
     def parse_request(self):
+        self.connection.settimeout(None)
+        self._body = None
         ok = BaseHTTPRequestHandler.parse_request(self)
         # The first requests after start-up are logged with times, so a
         # mount that stalls shows which request it was waiting on.
@@ -781,6 +805,7 @@ class Handler(BaseHTTPRequestHandler):
             self.drain_safe()
             self.reply(e.status, str(e).encode(), ctype="text/plain")
         except (BrokenPipeError, ConnectionResetError):
+            note("cut off by the Mac: %s %s" % (self.command, unquote(self.path)))
             self.close_connection = True
         except Exception as e:  # noqa
             self.drain_safe()
@@ -890,6 +915,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(chunk)
             sent += len(chunk)
         if sent != total:  # promised more than we delivered: drop the connection
+            note("failed: GET %s sent %d of %d bytes" % (p, sent, total))
             self.close_connection = True
 
     def do_GET(self):
@@ -909,7 +935,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.drain()
                 return self.reply(405, b"is a directory", ctype="text/plain")
             total = int(self.headers.get("Content-Length") or -1)
-            self.fs.write(p, self.body_iter(), total)
+            self.fs.write(p, self.body(), total)
             self.reply(204 if old else 201)
         self.dispatch(f)
 
@@ -992,6 +1018,28 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch(lambda: (self.drain(), self.reply(204)))
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64  # the default of 5 can turn away bursts
+
+    def get_request(self):
+        try:
+            return ThreadingHTTPServer.get_request(self)
+        except OSError as e:  # e.g. too many open files; otherwise silent
+            note("failed: new connection: %s" % e)
+            time.sleep(0.2)
+            raise
+
+    def handle_error(self, request, client_address):
+        # The Mac dropping a connection it no longer needs is normal.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            ThreadingHTTPServer.handle_error(self, request, client_address)
+
+
+class V6Server(Server):
+    address_family = socket.AF_INET6
+
+
 # --------------------------------------------------------------------------
 def find_adb(explicit):
     if explicit:
@@ -1025,17 +1073,13 @@ def main():
         backend = AdbBackend(adb, a.root, a.serial, media_scan=not a.no_media_scan)
     Handler.fs = Fs(backend, a.readonly)
     Handler.quiet = not a.verbose
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
-    srv.daemon_threads = True
+    srv = Server(("127.0.0.1", a.port), Handler)
     # Phone.localhost resolves to both ::1 (IPv6) and 127.0.0.1. macOS tries
     # ::1 first; answer there too rather than making it fall back, which
     # coincided with its first mount request stalling for the kernel's full
     # 90 s timeout. Only this Mac can reach ::1. Skipped if IPv6 is off.
     try:
-        class V6Server(ThreadingHTTPServer):
-            address_family = socket.AF_INET6
         srv6 = V6Server(("::1", a.port), Handler)
-        srv6.daemon_threads = True
         threading.Thread(target=srv6.serve_forever, daemon=True).start()
     except (OSError, AttributeError):
         pass
