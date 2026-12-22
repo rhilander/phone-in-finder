@@ -14,6 +14,10 @@ VOLNAME="Phone"
 MNT="$APP/$VOLNAME"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
+# macOS lets background programs open only 256 files at once. Connections, adb
+# and the mount all count towards that, so big copies could run out.
+ulimit -n 1024 2>/dev/null
+
 notify() { osascript -e "display notification \"$1\" with title \"$NAME\"" >/dev/null 2>&1; }
 find_adb() {
   if [ -x "$HERE/vendor/platform-tools/adb" ]; then echo "$HERE/vendor/platform-tools/adb"
@@ -65,6 +69,8 @@ start_server() {
   local serial="$1"; shift
   stop_server
   local extra=""; [ -f "$HERE/readonly" ] && extra="--readonly"
+  # Keep the previous log: replugging the phone restarts the server.
+  [ -f "$LOG" ] && mv -f "$LOG" "$HERE/server.old.log"
   nohup python3 "$HERE/phone_dav.py" --adb "$ADB" --serial "$serial" --port $PORT $extra "$@" >"$LOG" 2>&1 &
   echo $! > "$PIDFILE"
   # Go on as soon as the server answers (usually well under a second),

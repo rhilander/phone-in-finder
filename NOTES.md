@@ -92,6 +92,15 @@ collaborators.
   timeout (`webdav_sendmsg: sock_receive() timeout`). The server now also
   listens on ::1 (still this Mac only). Whether this fixes the 90 s is
   untested; the request log above is there to find out.
+- **Many files at once.** Two faults were found with a simulated phone
+  (2026-12): a failed upload never got its error reply, because the server
+  tried to read the upload a second time and hung; and connections left open
+  were never closed, so past macOS's limit of 256 open files uploads failed
+  with error 500. Now the error is sent at once, connections unused for 60 s
+  are closed, and the limit is raised to 1024. Failed requests are logged in
+  `server.log` as `failed: ...`, and the log from before the last reconnect
+  is kept as `server.old.log`. Whether either fault caused the error seen on
+  a real Mac when copying about 73 files is not yet confirmed.
 - **Deletes are permanent** because WebDAV has no Trash. A `readonly` flag file
   (or `--readonly`) blocks all changes.
 - **Testing without a phone.** `phone_dav.py --local DIR` serves a local
