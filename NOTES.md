@@ -34,6 +34,29 @@ collaborators.
 - **Cut-off uploads are errors.** If the Mac's upload stream ends early
   (connection dropped), the request fails instead of the partial data being
   saved as if it were the whole file.
+- **Failed uploads must not lose data.** In 2026-12 a user moved a folder to
+  a phone that seems to have filled up; 77 files ended up as 0 bytes on the
+  phone and were gone from the Mac. The server did answer 507, but macOS
+  uploads a file when it is closed, and `webdav_vnop_close` in Apple's
+  published webdavfs source ignores the result of `webdav_vnop_close_locked`,
+  so Finder never hears about that error and a move goes on to delete the
+  original. The empty file was Finder's placeholder. Errors are only
+  reported when a file is created or, for files Finder streams (it sends
+  `X-Expected-Entity-Length`), while data is still being sent. So:
+  - Creating a file is refused when the phone has under 200 MB free
+    (`RESERVE`), and Finder is told that much less space is available.
+  - Streamed files of 64 MB or more that won't fit are refused before
+    their data is sent.
+  - Every upload is also written to `arriving/` in the app folder
+    (`SafetyCopy`) and deleted once the phone's copy is checked. If all of
+    the data arrived but the phone didn't take it, it is moved to
+    `~/Phone in Finder - not copied/` with a notification (`Rescue`). This
+    also covers a server stopped (phone unplugged) after the data arrived.
+    No copy is made if the Mac would have under 2 GB left.
+  - The empty placeholder is deleted after a failed upload, and new files
+    are refused for 60 s (`PAUSE`) so Finder stops at the next file.
+  - Not covered: unplugging while a file is still on its way to the
+    server, and a Mac that is nearly full.
 - **Photos sees new files right away.** adb writes files straight to storage,
   which skips Android's media database (MediaStore), so Google Photos and
   Gallery wouldn't notice them until Android rescanned on its own or Photos
@@ -187,6 +210,11 @@ folder.
   same file holds the scan; temp and hidden names never scanned; `._*` and
   `.DS_Store` never reach the phone; uploads dropped mid-way (Content-Length
   and chunked) leave the old file intact and no leftovers.
+- Failed uploads (2026-12): tested with a fake `adb` that runs out of space:
+  before a copy, during one, and with small, streamed and large files;
+  server stopped before the phone confirmed; cancelled copies; 150 normal
+  files 8 at a time. How Finder itself reacts on a real Mac with a full
+  phone is **not tested**.
 - Speed fix (2026-12): tested with a fake `adb` that adds 0.25 s to every
   start. Listing a folder went from 0.5 s to under 0.02 s, and 40 one-file
   lookups from 10.5 s to 0.2 s. Copy, range read, move, copy, delete,
