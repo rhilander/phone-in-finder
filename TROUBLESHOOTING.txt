@@ -124,3 +124,5 @@ SAFE MODE (no changes allowed on the phone)
 LOGS (if you need help)
 - ~/Library/Application Support/Phone in Finder/watch.log
 - ~/Library/Application Support/Phone in Finder/server.log
+  (failed copies are listed as "failed: ..."; server.old.log is the log from
+  before the phone was last reconnected)
