@@ -66,6 +66,10 @@ Or double-click **Uninstall Phone in Finder.command** from the ZIP.
 - Only shared storage (`/sdcard`: Photos, Downloads, and so on) is shown.
   Android blocks `Android/data`.
 - Copies are checked by size, and a cut-off copy never replaces a file.
+- If the phone fills up or a file doesn't make it, the app tries to keep that
+  file in **Phone in Finder - not copied** in your Mac's home folder and shows
+  a notification. For anything irreplaceable, still **copy, check, then
+  delete** rather than move.
 - Copied photos and videos are indexed on the phone right away, so Google
   Photos and Gallery apps see them without a restart.
 - macOS `._*` / `.DS_Store` files stay on the Mac and are never written to the

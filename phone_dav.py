@@ -11,6 +11,7 @@ Backends:
   LocalBackend - a plain folder, used for testing without a phone
 """
 import argparse
+import json
 import mimetypes
 import os
 import posixpath
@@ -489,13 +490,14 @@ class AdbBackend(object):
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE)
             sent = 0
+            stopped = False
             try:
                 for c in chunks:
                     proc.stdin.write(c)
                     sent += len(c)
                 proc.stdin.close()
             except BrokenPipeError:
-                pass
+                stopped = True  # the phone stopped accepting data
             except BaseException:
                 # The upload from the Mac stopped early: throw the piece away.
                 proc.kill()
@@ -505,7 +507,7 @@ class AdbBackend(object):
             proc.wait()
             # Integrity check: never leave a silently truncated file on the phone.
             size = self._size(tmp)
-            if proc.returncode != 0 or size != sent:
+            if stopped or proc.returncode != 0 or size != sent:
                 self.sh("rm -f " + shlex.quote(tmp))
                 raise FsError(507, "write incomplete (%s of %s bytes)" % (size or 0, sent))
             self._ok("mv -f %s %s" % (shlex.quote(tmp), shlex.quote(dev)), "save")
@@ -554,6 +556,161 @@ def is_junk(path):
     return n.startswith("._") or n in JUNK_NAMES or "/.Trashes" in path or "/.Spotlight-V100" in path
 
 
+# The Mac's WebDAV driver sends a file's data when the file is closed, and
+# throws away any error it gets at that point (webdav_vnop_close in Apple's
+# webdavfs source). Finder then believes the copy worked, and a *move* deletes
+# the original. So an upload that fails here can be invisible to Finder, and
+# this program must not lose the data. See "Failed uploads" in NOTES.md.
+MB = 1024 * 1024
+RESERVE = 200 * MB      # refuse new files when the phone has less than this free
+MARGIN = 10 * MB        # room to leave on the phone after a file of known size
+EARLY = 64 * MB         # files this big are refused before their data is sent
+MAC_RESERVE = 2048 * MB  # don't keep safety copies if the Mac has less than this
+PAUSE = 60.0            # seconds new files are refused after a failed upload
+
+
+class SafetyCopy(object):
+    """A copy of one upload on the Mac, kept until the phone has the file.
+
+    `<id>.path` holds the file's path on the phone. The data is `<id>.part`
+    while it arrives and `<id>.whole` once every byte is here.
+    """
+
+    def __init__(self, folder, path, total):
+        self.base = self.f = None
+        self.whole = False
+        if not folder:
+            return
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if shutil.disk_usage(folder).free < max(total, 0) + MAC_RESERVE:
+                return
+            self.base = os.path.join(folder, uuid.uuid4().hex)
+            with open(self.base + ".path", "w") as f:
+                json.dump(path, f)
+            self.f = open(self.base + ".part", "wb")
+        except OSError:
+            self.discard()
+
+    def tee(self, chunks):
+        """Passes the upload through, keeping a copy of it."""
+        for c in chunks:
+            if self.f:
+                try:
+                    self.f.write(c)
+                except OSError:  # the Mac is full: carry on without a copy
+                    self.discard()
+            yield c
+        if self.f:
+            try:
+                self.f.close()
+                self.f = None
+                os.replace(self.base + ".part", self.base + ".whole")
+                self.whole = True
+            except OSError:
+                self.discard()
+
+    def discard(self):
+        if self.f:
+            try:
+                self.f.close()
+            except OSError:
+                pass
+            self.f = None
+        self.whole = False
+        if self.base:
+            for ext in (".part", ".whole", ".path"):
+                try:
+                    os.remove(self.base + ext)
+                except OSError:
+                    pass
+
+
+class Rescue(object):
+    """Puts files the phone didn't take in a folder on the Mac, and says so."""
+
+    def __init__(self, folder, spool):
+        self.folder, self.spool = folder, spool
+        self.lock = threading.Lock()
+        self.saved = self.lost = 0
+
+    def keep(self, base, path):
+        """Moves a complete safety copy into the rescue folder. Returns its
+        new path, or None if that failed (the safety copy is then left alone)."""
+        try:
+            with self.lock:
+                parts = [n for n in path.split("/") if n not in ("", ".", "..")]
+                dst = os.path.join(self.folder, *parts)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                stem, ext = os.path.splitext(dst)
+                n = 2
+                while os.path.lexists(dst):
+                    dst = "%s %d%s" % (stem, n, ext)
+                    n += 1
+                shutil.move(base + ".whole", dst)
+            os.remove(base + ".path")
+            return dst
+        except OSError as e:
+            note("failed: keeping a copy of %s: %s" % (path, e))
+            return None
+
+    def recover(self, clean=False):
+        """Rescues complete uploads left behind when the server was stopped
+        before the phone confirmed them. clean: also delete incomplete ones
+        (only at start-up, when no upload can be running)."""
+        try:
+            names = os.listdir(self.spool)
+        except OSError:
+            return
+        for n in names:
+            base, ext = os.path.splitext(os.path.join(self.spool, n))
+            if ext != ".path":
+                continue
+            try:
+                if os.path.exists(base + ".whole"):
+                    with open(base + ".path") as f:
+                        path = json.load(f)
+                    dst = self.keep(base, path)
+                    if dst:
+                        note("kept: %s was not confirmed by the phone, saved as %s" % (path, dst))
+                        self.report(True)
+                elif clean:
+                    for e in (".part", ".path"):
+                        if os.path.exists(base + e):
+                            os.remove(base + e)
+            except (OSError, ValueError) as e:
+                note("failed: checking %s: %s" % (n, e))
+
+    def report(self, saved):
+        """Counts a failed file; one notification covers a burst of them."""
+        with self.lock:
+            first = not (self.saved or self.lost)
+            if saved:
+                self.saved += 1
+            else:
+                self.lost += 1
+        if first:
+            t = threading.Timer(3, self.notify)
+            t.daemon = True
+            t.start()
+
+    def notify(self):
+        with self.lock:
+            saved, lost, self.saved, self.lost = self.saved, self.lost, 0, 0
+        msg = []
+        if saved:
+            msg.append("%d not copied to the phone. Kept on your Mac in your home folder: %s."
+                       % (saved, os.path.basename(self.folder)))
+        if lost:
+            msg.append("%d not copied to the phone and NOT kept. Don't delete the originals." % lost)
+        if msg and shutil.which("osascript"):
+            # Only numbers and our own folder name go in, never file names.
+            subprocess.run(["osascript", "-e", 'on run a', "-e",
+                            'display notification (item 1 of a) with title "Phone in Finder" '
+                            'subtitle "Some files did not copy"', "-e", "end run", " ".join(msg)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 class Fs(object):
     # Folder listings are reused for this long. Every change made through
     # Finder clears the cache at once, so this only delays changes made on the
@@ -561,8 +718,10 @@ class Fs(object):
     # Finder fall back to asking the phone about files one by one.
     TTL = 15.0
 
-    def __init__(self, backend, readonly=False):
-        self.b, self.readonly = backend, readonly
+    def __init__(self, backend, readonly=False, rescue=None):
+        self.b, self.readonly, self.rescue = backend, readonly, rescue
+        self.placeholders = set()  # empty files Finder made, still without data
+        self.paused_until = 0      # new files are refused until then
         self.junk = {}
         self.cache = {}
         self.loading = {}  # folder -> Event, while one request lists it
@@ -619,32 +778,105 @@ class Fs(object):
         return [(n, e) for n, e in self._dirlist(p).items()
                 if not is_junk(n) and not is_partial(n)]
 
+    def free(self):
+        """Free bytes on the phone right now, or None if it can't tell."""
+        try:
+            d = self.b.disk()
+        except Exception:
+            d = None
+        self._disk = (time.time(), d)
+        return d[1] if d else None
+
     def disk(self):
         if time.time() - self._disk[0] > 30:
-            try:
-                self._disk = (time.time(), self.b.disk())
-            except Exception:
-                self._disk = (time.time(), None)
-        return self._disk[1]
+            self.free()
+        d = self._disk[1]
+        # Show the space we'd actually accept files into, so Finder can say
+        # "not enough space" before it starts.
+        return (d[0], max(0, d[1] - RESERVE)) if d else None
 
     def _w(self):
         if self.readonly:
             raise FsError(403, "read-only mode")
 
-    def write(self, p, chunks, total):
+    def write(self, p, chunks, total, is_new=False, refuse=None):
+        """Saves an upload. total is its size, or -1 if unknown. refuse, if
+        given, sends the error to the Mac before the data has been read."""
         if is_junk(p):
             self.junk[p] = b"".join(chunks)
             return
         self._w()
         try:
-            self.b.write(p, chunks, total)
+            if total == 0:
+                self._create(p, chunks, is_new)
+            else:
+                self._upload(p, chunks, total, refuse)
         finally:
             self.invalidate()
+
+    def _create(self, p, chunks, is_new):
+        # Finder first makes an empty file. An error here is always shown and
+        # stops the copy, so this is the place to say no.
+        if time.time() < self.paused_until:
+            raise FsError(507, "an upload just failed; new files are refused for a minute")
+        free = self.free()
+        if free is not None and free < RESERVE:
+            raise FsError(507, "the phone is full (%d MB free)" % (free // MB))
+        self.b.write(p, chunks, 0)
+        if is_new:
+            self.placeholders.add(p)
+
+    def _upload(self, p, chunks, total, refuse):
+        copy = SafetyCopy(self.rescue.spool if self.rescue else None, p, total)
+        data = copy.tee(chunks)
+        try:
+            free = self.free() if total > 0 else None
+            if free is not None and total > free - MARGIN:
+                if refuse and total >= EARLY:
+                    refuse()
+                raise FsError(507, "the phone is full (%d MB free, file is %d MB)"
+                              % (free // MB, total // MB))
+            self.b.write(p, data, total)
+        except Exception as e:
+            try:
+                for _ in data:  # receive the rest, so the safety copy is whole
+                    pass
+            except Exception:
+                pass
+            self._failed(p, copy, e)
+            raise
+        copy.discard()
+        self.placeholders.discard(p)
+
+    def _failed(self, p, copy, err):
+        cut_off = isinstance(err, ConnectionError)
+        if not cut_off:
+            # Stop Finder at the next file, instead of letting it move
+            # everything else onto a phone that isn't taking files.
+            self.paused_until = time.time() + PAUSE
+            # An empty file would look as if the copy had worked.
+            if p in self.placeholders:
+                try:
+                    self.b.remove(p)
+                    self.placeholders.discard(p)
+                except Exception:
+                    pass
+        if copy.whole:
+            dst = self.rescue.keep(copy.base, p)
+            if dst:
+                note("kept: %s saved as %s" % (p, dst))
+            self.rescue.report(bool(dst))
+        else:
+            # Not all of the data came, so there is nothing whole to keep.
+            copy.discard()
+            if self.rescue and not cut_off:
+                self.rescue.report(False)
 
     def mutate(self, name, *args):
         self._w()
         try:
             getattr(self.b, name)(*args)
+            self.placeholders.difference_update(args)
         finally:
             self.invalidate()
 
@@ -708,6 +940,7 @@ class Handler(BaseHTTPRequestHandler):
         if code >= 400 and code != 404:
             note("failed: %s %s -> %d %s" % (self.command, unquote(self.path), code,
                                              body.decode("utf-8", "replace")))
+        self._answered = True
         self.send_response(code)
         self.send_header("Content-Length", str(len(body)))
         if ctype:
@@ -772,6 +1005,7 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         self.connection.settimeout(None)
         self._body = None
+        self._answered = False
         ok = BaseHTTPRequestHandler.parse_request(self)
         # The first requests after start-up are logged with times, so a
         # mount that stalls shows which request it was waiting on.
@@ -803,7 +1037,10 @@ class Handler(BaseHTTPRequestHandler):
             fn()
         except FsError as e:
             self.drain_safe()
-            self.reply(e.status, str(e).encode(), ctype="text/plain")
+            if self._answered:  # refused early, before the data was read
+                self.close_connection = True
+            else:
+                self.reply(e.status, str(e).encode(), ctype="text/plain")
         except (BrokenPipeError, ConnectionResetError):
             note("cut off by the Mac: %s %s" % (self.command, unquote(self.path)))
             self.close_connection = True
@@ -934,8 +1171,17 @@ class Handler(BaseHTTPRequestHandler):
             if old is not None and old.is_dir:
                 self.drain()
                 return self.reply(405, b"is a directory", ctype="text/plain")
-            total = int(self.headers.get("Content-Length") or -1)
-            self.fs.write(p, self.body(), total)
+            # Finder streams bigger files in pieces and gives the size in its
+            # own header. Only then does it look at errors while it is sending,
+            # so only then is it safe and useful to refuse early.
+            refuse = None
+            total = int(self.headers.get("Content-Length") or "-1")
+            if total < 0 and self.headers.get("X-Expected-Entity-Length", "").isdigit():
+                total = int(self.headers["X-Expected-Entity-Length"]) or -1
+
+                def refuse():
+                    self.reply(507, b"the phone is full", ctype="text/plain")
+            self.fs.write(p, self.body(), total, old is None, refuse)
             self.reply(204 if old else 201)
         self.dispatch(f)
 
@@ -1061,6 +1307,12 @@ def main():
     ap.add_argument("--no-media-scan", action="store_true",
                     help="don't ask the phone to index changed files for Photos/Gallery")
     ap.add_argument("--local", metavar="DIR", help="serve a local folder instead (testing)")
+    ap.add_argument("--rescue", metavar="DIR",
+                    default=os.path.expanduser("~/Phone in Finder - not copied"),
+                    help="where to keep files the phone didn't take")
+    ap.add_argument("--spool", metavar="DIR",
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "arriving"),
+                    help="where uploads are kept until the phone has them")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
 
@@ -1071,9 +1323,11 @@ def main():
         if not adb:
             sys.exit("adb not found. Run: ./phone-in-finder setup")
         backend = AdbBackend(adb, a.root, a.serial, media_scan=not a.no_media_scan)
-    Handler.fs = Fs(backend, a.readonly)
+    rescue = Rescue(a.rescue, a.spool)
+    Handler.fs = Fs(backend, a.readonly, rescue)
     Handler.quiet = not a.verbose
     srv = Server(("127.0.0.1", a.port), Handler)
+    rescue.recover(clean=True)  # after the port is ours, so no other server is running
     # Phone.localhost resolves to both ::1 (IPv6) and 127.0.0.1. macOS tries
     # ::1 first; answer there too rather than making it fall back, which
     # coincided with its first mount request stalling for the kernel's full
@@ -1105,6 +1359,11 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # The phone may have been unplugged before it confirmed a file.
+        rescue.recover()
+        if rescue.saved or rescue.lost:
+            rescue.notify()
         if isinstance(backend, AdbBackend):
             backend.shells.close()
 

@@ -62,6 +62,15 @@ FILES
 - Deleting is PERMANENT (no Trash on the phone). Finder will warn you.
 - Only shared storage (/sdcard) is visible. Android/data is blocked by Android.
 - Big copies: don't unplug until Finder finishes.
+- "NOT ENOUGH SPACE" / "SOME FILES DID NOT COPY": the phone is full (new
+  files are refused below 200 MB free) or stopped taking files. Files that
+  didn't make it are kept in "Phone in Finder - not copied" in your home
+  folder (Finder > Go > Home). Check them before deleting anything, then free
+  up space on the phone and copy them again. After a failure, new files are
+  refused for a minute, so wait a moment before trying again.
+- Moving files (Cmd-drag) deletes them from the Mac. macOS doesn't always
+  tell Finder when a copy failed, so for anything irreplaceable: copy,
+  check, then delete.
 - New photos should show up in Google Photos / Gallery within a few
   seconds of the copy finishing (the app asks the phone to index each file).
   If they don't: wait a few seconds and pull down to refresh in Photos. Still
