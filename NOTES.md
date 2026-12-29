@@ -70,6 +70,13 @@ collaborators.
   cached (`opened`). If files looked at *earlier* would still cause the
   problem, the copy is stopped at the start with a pop-up, and the watcher
   mounts the drive again, which empties the cache (`.refresh`).
+  That pop-up came up too often: opening the folder after a copy makes Finder
+  load a preview of every photo in it (about 100 cut-off reads a minute in the
+  log), which marks them all. So files up to 32 MB (`WHOLE_READ`) are now
+  fetched from the phone first and sent in one go, which is usually over before
+  Finder closes the file. Bigger ones (videos) can still get marked; if
+  so, the drive is refreshed quietly once nobody has touched the Mac for
+  5 minutes (`ask_quiet_refresh`), unless a file on it is open.
 - **Batches over 512 files are stopped with a pop-up (`BIG_BATCH`).** Added on
   request before the cause above was known. In a simulation 1,144 files copy
   fine without the limit; it can probably go once that's confirmed on a real Mac.

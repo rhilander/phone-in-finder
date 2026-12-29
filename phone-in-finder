@@ -55,6 +55,11 @@ stop_server() {
   sleep 0.5
 }
 
+umount_if_unused() {
+  local v; v="$(mount_points | head -1)"
+  [ -n "$v" ] && umount "$v" >/dev/null 2>&1
+}
+
 unmount_all() {
   mount_points | while read -r v; do
     diskutil unmount force "$v" >/dev/null 2>&1 || umount -f "$v" >/dev/null 2>&1
@@ -140,16 +145,22 @@ cancel_mount() {
 }
 
 watch() {
-  local ADB last="" now state serial started=0
+  local ADB last="" now state serial started=0 quiet=""
   ADB="$(find_adb)"; [ -z "$ADB" ] && { echo "adb missing"; exit 1; }
   "$ADB" start-server >/dev/null 2>&1
   while true; do
     now="$(phone_state "$ADB")"
     # The server asks for this when macOS's file cache would break a big copy.
     # Treat it as if the phone had just been plugged in again.
+    # "quiet": nobody is using the Mac, so only do it if no file is open
+    # (then a plain umount refuses) and don't show a notification.
     if [ -f "$HERE/.refresh" ]; then
-      rm -f "$HERE/.refresh"
-      case "$last" in device*) cancel_mount; unmount_all; stop_server; last="";; esac
+      quiet="$(cat "$HERE/.refresh")"; rm -f "$HERE/.refresh"
+      case "$last" in device*)
+        if [ -z "$quiet" ] || umount_if_unused; then
+          cancel_mount; unmount_all; stop_server; last=""
+        else quiet=""; fi;;
+      esac
     fi
     if [ "$now" != "$last" ]; then
       read -r state serial <<< "$now"
@@ -174,8 +185,9 @@ watch() {
     if [ -n "$MOUNT_PID" ]; then
       if ! kill -0 "$MOUNT_PID" 2>/dev/null; then
         wait "$MOUNT_PID" 2>/dev/null; MOUNT_PID=""; started=0
-        if is_mounted; then notify "Connected. Your phone is under Locations in the Finder sidebar."
+        if is_mounted; then [ -n "$quiet" ] || notify "Connected. Your phone is under Locations in the Finder sidebar."
         else notify "Connected, but mounting failed. See TROUBLESHOOTING.txt."; fi
+        quiet=""
       elif [ $((SECONDS - started)) -ge 90 ]; then
         cancel_mount; started=0
         notify "Mounting is taking too long. Unplug the phone and plug it in again."
