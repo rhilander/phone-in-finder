@@ -52,13 +52,27 @@ collaborators.
     drag is a copy and never deletes the original. For a short time (PR 14)
     the app kept such files in `~/Phone in Finder - not copied`; removed
     on request because it wasn't intuitive.
-- **Batches over 512 files are stopped with a pop-up (`BIG_BATCH`).** On a real
-  Mac (2026-12-29) two copies stopped after 532 and 529 files with "you don't
-  have permission to access some of the items". The server had no errors; the
-  system log shows `pwrite` failing with "Operation not permitted" inside
-  macOS. The exact limit is not known (webdavfs keeps at most 512 cache
-  files, `WEBDAV_MAX_OPEN_FILES`, which may be related). It counted per copy: the
-  second one got just as far 40 minutes later.
+- **Previews must not be read during a copy** (the "you don't have permission
+  to access some of the items" error). On a real Mac (2026-12-29) copies
+  stopped after 532, 529 and 460 files; the server had no errors, and the
+  system log showed `pwrite` failing with "Operation not permitted" inside
+  macOS. What fits the logs and Apple's published webdavfs source:
+  - `webdavfs_agent` keeps the last 512 opened files cached for an hour
+    (`WEBDAV_MAX_OPEN_FILES`, `FILE_CACHE_TIMEOUT`).
+  - Finder reads the start of each copied photo for a preview, then stops.
+    macOS marks that cache file append-only (`UF_APPEND`).
+  - Once the cache is full, the oldest entries are dropped. When the first
+    marked one goes, the next write is refused. In the first run, the 22nd file
+    was the first with a cut-off preview, and the 533rd file failed. The last
+    step (why the mark carries over) isn't visible in the source.
+  So while files are being copied, reads over 16 KB get "423 Locked"
+  (`copying`), and nothing gets marked. The server also tracks what macOS has
+  cached (`opened`). If files looked at *earlier* would still cause the
+  problem, the copy is stopped at the start with a pop-up, and the watcher
+  mounts the drive again, which empties the cache (`.refresh`).
+- **Batches over 512 files are stopped with a pop-up (`BIG_BATCH`).** Added on
+  request before the cause above was known. In a simulation 1,144 files copy
+  fine without the limit; it can probably go once that's confirmed on a real Mac.
 - **How Finder copies a batch** (seen in the same log): it first makes an empty
   file for *every* item, then for each one deletes it, makes it again and
   sends the data. So a copy that stops leaves empty files for everything it
@@ -223,6 +237,9 @@ folder.
   same file holds the scan; temp and hidden names never scanned; `._*` and
   `.DS_Store` never reach the phone; uploads dropped mid-way (Content-Length
   and chunked) leave the old file intact and no leftovers.
+- Previews (2026-12): a model of macOS's cache, run against the real server,
+  gave the same failure as the Mac (after 532 of 744 files) with the old
+  version and none with the new one. **Not tested** on a real Mac.
 - Failed uploads, big batches and leftovers (2026-12): tested with a fake `adb`
   and Finder's order of requests: full before and during a copy, streamed
   files, batches of 512 and 530, a batch that stops half-way, a new batch
