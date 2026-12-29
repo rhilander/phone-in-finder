@@ -77,6 +77,12 @@ collaborators.
   Finder closes the file. Bigger ones (videos) can still get marked; if
   so, the drive is refreshed quietly once nobody has touched the Mac for
   5 minutes (`ask_quiet_refresh`), unless a file on it is open.
+  Even 3 marked files stopped a copy of 1,144 (2026-12-29), and opening the
+  folder was enough to mark them. So the drive now says it doesn't want
+  thumbnails: the Mac's log showed it looking for `/.ql_disablethumbnails` at the
+  top of the drive, and the server now answers that it exists (`NO_THUMBS`).
+  Apple doesn't document this file, so check that the log no longer shows a
+  burst of `GET`s when the folder is opened.
 - **No limit on the number of files per copy.** For a day in 2026-12 batches
   over 512 were refused, before the cause above was known. Removed on request.
   Going past 512 works as long as the oldest files in macOS's cache aren't

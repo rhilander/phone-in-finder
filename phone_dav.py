@@ -576,8 +576,11 @@ class AdbBackend(object):
 # --------------------------------------------------------------------------
 # Filesystem layer: caching + macOS junk files kept in RAM (never hit the phone)
 # --------------------------------------------------------------------------
+# macOS looks for this file at the top of a drive, and doesn't make thumbnails
+# of the files on it if it is there. See "Previews" in NOTES.md.
+NO_THUMBS = "/.ql_disablethumbnails"
 JUNK_NAMES = {".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd", ".hidden",
-              ".metadata_never_index", "Icon\r", ".localized", ".TemporaryItems"}
+              ".metadata_never_index", NO_THUMBS[1:], "Icon\r", ".localized", ".TemporaryItems"}
 
 
 def is_junk(path):
@@ -674,7 +677,7 @@ class Fs(object):
         # Our picture of macOS's cache, oldest first: path -> [time, partly read]
         self.opened = {}
         self.paused_until = 0      # new files are refused until then
-        self.junk = {}
+        self.junk = {NO_THUMBS: b""}  # not on the phone, only shown to the Mac
         self.cache = {}
         self.loading = {}  # folder -> Event, while one request lists it
         self.gen = 0       # bumped by invalidate(), so stale listings aren't stored
