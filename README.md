@@ -66,10 +66,13 @@ Or double-click **Uninstall Phone in Finder.command** from the ZIP.
 - Only shared storage (`/sdcard`: Photos, Downloads, and so on) is shown.
   Android blocks `Android/data`.
 - Copies are checked by size, and a cut-off copy never replaces a file.
-- If the phone fills up or a file doesn't make it, the app tries to keep that
-  file in **Phone in Finder - not copied** in your Mac's home folder and shows
-  a notification. For anything irreplaceable, still **copy, check, then
-  delete** rather than move.
+- **Copy up to 512 files at a time.** macOS stops bigger batches part-way with
+  a misleading "permission" error, so the app stops them at the start and
+  tells you.
+- Files that aren't copied stay where they were on your Mac. New files are
+  refused when the phone has less than 1 GB free.
+- Drag to copy, rather than Cmd-drag to move, for anything irreplaceable:
+  copying never deletes the original.
 - Copied photos and videos are indexed on the phone right away, so Google
   Photos and Gallery apps see them without a restart.
 - macOS `._*` / `.DS_Store` files stay on the Mac and are never written to the
