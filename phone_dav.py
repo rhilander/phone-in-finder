@@ -595,8 +595,7 @@ RESERVE = 1024 * MB     # refuse new files when the phone has less than this fre
 MARGIN = 10 * MB        # room to leave on the phone after a file of known size
 EARLY = 64 * MB         # files this big are refused before their data is sent
 PAUSE = 60.0            # seconds new files are refused after a failed upload
-BIG_BATCH = 512         # most files per copy; see "Batches over 512" in NOTES.md
-STOPPED_IDLE = 10.0     # the same as LEFTOVER_IDLE, after refusing a big batch
+STOPPED_IDLE = 10.0     # the same as LEFTOVER_IDLE, after refusing a batch
 LEFTOVER_IDLE = 180.0   # seconds without activity before leftovers are removed
 # macOS keeps the last 512 opened files in a cache for an hour. A file that was
 # only partly read (Finder does that for previews) stays there marked
@@ -630,6 +629,14 @@ def away():
         return 0
 
 
+def keep_awake():
+    """Stops the Mac from going to sleep by itself for the next 3 minutes."""
+    if shutil.which("caffeinate"):
+        p = subprocess.Popen(["caffeinate", "-i", "-t", "180"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        threading.Thread(target=p.wait, daemon=True).start()
+
+
 def alert(title, text):
     """Shows a pop-up box that stays until it is dismissed."""
     if shutil.which("osascript"):
@@ -658,7 +665,7 @@ class Fs(object):
         self.active = 0            # uploads running now
         self.last_change = time.time()
         self.last_upload = 0       # when file data last arrived
-        self.too_big = False       # this batch was refused for its size
+        self.refused = False       # this batch was refused at the start
         self.last_read = 0         # when file data was last sent to the Mac
         self.quiet_asked = 0       # when a quiet refresh was last asked for
         self.want_refresh = False  # mount the drive again to empty the cache
@@ -801,11 +808,11 @@ class Fs(object):
             new = is_new and p not in self.reached
             if time.time() - self.last_change > 20:
                 self.batch = 0     # a new copy, even if the last one left files
-            full = new and not self.too_big and self._cache_trouble(self.batch + 1)
-            refuse = new and (self.too_big or full or self.batch >= BIG_BATCH)
-            first = refuse and not self.too_big
-            self.too_big = self.too_big or refuse
-        if first and full:
+            full = new and not self.refused and self._cache_trouble(self.batch + 1)
+            refuse = new and (self.refused or full)
+            first = refuse and not self.refused
+            self.refused = self.refused or refuse
+        if first:
             note("stopped: %d of the %d files in macOS's cache were partly read"
                  % (sum(e[1] for e in list(self.opened.values())), len(self.opened)))
             self.want_refresh = True
@@ -814,13 +821,6 @@ class Fs(object):
                   "part-way. Nothing was copied, and your files are still where they were.\n\n"
                   "Phone will disappear from Finder and come back in about 20 seconds. Then "
                   "copy again. If it doesn't come back, unplug the phone and plug it in again.")
-        elif first:
-            note("stopped: a batch of more than %d files" % BIG_BATCH)
-            alert("Too many files at once",
-                  "macOS can stop part-way through copies of more than about %d files to the "
-                  "phone, with a misleading error. So this copy was stopped before "
-                  "it started, and your files are still where they were.\n\n"
-                  "Copy them again in batches of %d or fewer." % (BIG_BATCH, BIG_BATCH // 100 * 100))
         if refuse:
             raise FsError(413, "this batch was stopped before it started")
         # A batch makes hundreds of these in a row, so with plenty of room
@@ -876,7 +876,7 @@ class Fs(object):
         """When a copy stops half-way, removes the empty files Finder made for
         the files it never got to, so the phone only shows what was copied."""
         with self.batch_lock:
-            stopped = self.too_big
+            stopped = self.refused
             idle = STOPPED_IDLE if stopped else LEFTOVER_IDLE
             if self.active or time.time() - self.last_change < idle:
                 return 0
@@ -886,7 +886,7 @@ class Fs(object):
             # The batch is over either way: forget it.
             self.placeholders.clear()
             self.reached.clear()
-            self.too_big = False
+            self.refused = False
             self.batch = 0
         n = 0
         while left:
@@ -913,7 +913,7 @@ class Fs(object):
         """Asks the watcher (phone-in-finder watch) to mount the drive again,
         once the leftovers of the stopped copy are gone."""
         with self.batch_lock:
-            if not self.want_refresh or self.too_big or self.active \
+            if not self.want_refresh or self.refused or self.active \
                     or time.time() - max(self.last_change, self.last_read) < STOPPED_IDLE:
                 return  # not while anything is being copied, either way
             self.want_refresh = False
@@ -927,7 +927,7 @@ class Fs(object):
         with self.batch_lock:
             if self.active or self.placeholders or now - self.quiet_asked < 600 \
                     or now - max(self.last_change, self.last_read) < 60 \
-                    or not self._cache_trouble(BIG_BATCH):
+                    or not self._cache_trouble(CACHE_SLOTS):
                 return
         if away() < AWAY:
             return
@@ -937,9 +937,13 @@ class Fs(object):
             f.write("quiet\n")
 
     def watch_leftovers(self):
+        awake = 0
         while True:
             time.sleep(5)
             try:
+                if self.copying() and time.time() - awake > 120:
+                    awake = time.time()
+                    keep_awake()
                 self.clean_leftovers()
                 self.ask_refresh()
                 self.ask_quiet_refresh()

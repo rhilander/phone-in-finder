@@ -66,9 +66,8 @@ Or double-click **Uninstall Phone in Finder.command** from the ZIP.
 - Only shared storage (`/sdcard`: Photos, Downloads, and so on) is shown.
   Android blocks `Android/data`.
 - Copies are checked by size, and a cut-off copy never replaces a file.
-- **Copy up to 512 files at a time.** macOS can stop bigger batches part-way
-  with a misleading "permission" error, so the app stops them at the start and
-  tells you.
+- **Copy as many files at once as fit.** Finder shows the space that can be
+  used. Keep the Mac's lid open and the phone plugged in until it's done.
 - While files are being copied to the phone, files already on it can't be
   opened, previewed or copied to the Mac. Wait for the copy to finish.
 - Files that aren't copied stay where they were on your Mac. New files are

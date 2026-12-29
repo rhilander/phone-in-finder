@@ -77,15 +77,18 @@ collaborators.
   Finder closes the file. Bigger ones (videos) can still get marked; if
   so, the drive is refreshed quietly once nobody has touched the Mac for
   5 minutes (`ask_quiet_refresh`), unless a file on it is open.
-- **Batches over 512 files are stopped with a pop-up (`BIG_BATCH`).** Added on
-  request before the cause above was known. In a simulation 1,144 files copy
-  fine without the limit; it can probably go once that's confirmed on a real Mac.
+- **No limit on the number of files per copy.** For a day in 2026-12 batches
+  over 512 were refused, before the cause above was known. Removed on request.
+  Going past 512 works as long as the oldest files in macOS's cache aren't
+  partly read: in the first failed run, files 513 to 532 took the places of
+  clean ones without trouble. The Mac is kept awake (`caffeinate`) while files
+  are being copied.
 - **How Finder copies a batch** (seen in the same log): it first makes an empty
   file for *every* item, then for each one deletes it, makes it again and
   sends the data. So a copy that stops leaves empty files for everything it
   didn't reach; this may also be where an earlier report of 77 empty files came
   from. When nothing has happened for 3 minutes (10 s after refusing a
-  big batch), those are removed from the phone (`clean_leftovers`), only if
+  batch), those are removed from the phone (`clean_leftovers`), only if
   still empty and only if there are 5 or more. If the server restarts first
   (phone unplugged), they stay.
 - **Making empty files is quick.** They go through the open adb shell
@@ -249,9 +252,9 @@ folder.
   version and none with the new one. **Not tested** on a real Mac.
 - Failed uploads, big batches and leftovers (2026-12): tested with a fake `adb`
   and Finder's order of requests: full before and during a copy, streamed
-  files, batches of 512 and 530, a batch that stops half-way, a new batch
+  files, batches of 530 and 1,200, a batch that stops half-way, a new batch
   right after, long uploads, 150 files 8 at a time. **Not tested** on a
-  real Mac: the pop-up, what Finder itself shows, and whether 512 always works.
+  real Mac: the pop-up, what Finder itself shows, and copies of over 1,000 files.
 - Speed fix (2026-12): tested with a fake `adb` that adds 0.25 s to every
   start. Listing a folder went from 0.5 s to under 0.02 s, and 40 one-file
   lookups from 10.5 s to 0.2 s. Copy, range read, move, copy, delete,
