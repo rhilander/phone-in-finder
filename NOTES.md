@@ -34,29 +34,42 @@ collaborators.
 - **Cut-off uploads are errors.** If the Mac's upload stream ends early
   (connection dropped), the request fails instead of the partial data being
   saved as if it were the whole file.
-- **Failed uploads must not lose data.** In 2026-12 a user moved a folder to
-  a phone that seems to have filled up; 77 files ended up as 0 bytes on the
-  phone and were gone from the Mac. The server did answer 507, but macOS
-  uploads a file when it is closed, and `webdav_vnop_close` in Apple's
-  published webdavfs source ignores the result of `webdav_vnop_close_locked`,
-  so Finder never hears about that error and a move goes on to delete the
-  original. The empty file was Finder's placeholder. Errors are only
-  reported when a file is created or, for files Finder streams (it sends
-  `X-Expected-Entity-Length`), while data is still being sent. So:
-  - Creating a file is refused when the phone has under 200 MB free
+- **Failed uploads.** The aim is that anything not copied simply stays where
+  it was on the Mac, with nothing misleading left on the phone. Finder decides
+  whether to delete the original of a *moved* file, and it can only do that
+  right if it hears about errors. macOS uploads a file when it is closed, and
+  `webdav_vnop_close` in Apple's published webdavfs source ignores the result
+  of `webdav_vnop_close_locked`, so errors at that point are lost. So files
+  are refused before their data is sent wherever possible:
+  - Creating a file is refused when the phone has under 1 GB free
     (`RESERVE`), and Finder is told that much less space is available.
-  - Streamed files of 64 MB or more that won't fit are refused before
-    their data is sent.
-  - Every upload is also written to `arriving/` in the app folder
-    (`SafetyCopy`) and deleted once the phone's copy is checked. If all of
-    the data arrived but the phone didn't take it, it is moved to
-    `~/Phone in Finder - not copied/` with a notification (`Rescue`). This
-    also covers a server stopped (phone unplugged) after the data arrived.
-    No copy is made if the Mac would have under 2 GB left.
-  - The empty placeholder is deleted after a failed upload, and new files
-    are refused for 60 s (`PAUSE`) so Finder stops at the next file.
-  - Not covered: unplugging while a file is still on its way to the
-    server, and a Mac that is nearly full.
+  - Streamed files (`X-Expected-Entity-Length`) of 64 MB or more that won't
+    fit are refused before their data is sent.
+  - After a failed upload its empty file is deleted and new files are refused
+    for 60 s (`PAUSE`), so Finder stops at the next file.
+  - Remaining risk, for moves only (Cmd-drag): one file failing at the last
+    moment (cable pulled, or a file over about 1 GB that doesn't fit). A plain
+    drag is a copy and never deletes the original. For a short time (PR 14)
+    the app kept such files in `~/Phone in Finder - not copied`; removed
+    on request because it wasn't intuitive.
+- **Batches over 512 files are stopped with a pop-up (`BIG_BATCH`).** On a real
+  Mac (2026-12-29) two copies stopped after 532 and 529 files with "you don't
+  have permission to access some of the items". The server had no errors; the
+  system log shows `pwrite` failing with "Operation not permitted" inside
+  macOS. The exact limit is not known (webdavfs keeps at most 512 cache
+  files, `WEBDAV_MAX_OPEN_FILES`, which may be related). It counted per copy: the
+  second one got just as far 40 minutes later.
+- **How Finder copies a batch** (seen in the same log): it first makes an empty
+  file for *every* item, then for each one deletes it, makes it again and
+  sends the data. So a copy that stops leaves empty files for everything it
+  didn't reach; this may also be where an earlier report of 77 empty files came
+  from. When nothing has happened for 3 minutes (10 s after refusing a
+  big batch), those are removed from the phone (`clean_leftovers`), only if
+  still empty and only if there are 5 or more. If the server restarts first
+  (phone unplugged), they stay.
+- **Making empty files is quick.** They go through the open adb shell
+  (`create`), not a new `adb` per file, which took about 0.5 s each on a real
+  phone, so 700 files took almost 6 minutes before anything was copied.
 - **Photos sees new files right away.** adb writes files straight to storage,
   which skips Android's media database (MediaStore), so Google Photos and
   Gallery wouldn't notice them until Android rescanned on its own or Photos
@@ -210,11 +223,11 @@ folder.
   same file holds the scan; temp and hidden names never scanned; `._*` and
   `.DS_Store` never reach the phone; uploads dropped mid-way (Content-Length
   and chunked) leave the old file intact and no leftovers.
-- Failed uploads (2026-12): tested with a fake `adb` that runs out of space:
-  before a copy, during one, and with small, streamed and large files;
-  server stopped before the phone confirmed; cancelled copies; 150 normal
-  files 8 at a time. How Finder itself reacts on a real Mac with a full
-  phone is **not tested**.
+- Failed uploads, big batches and leftovers (2026-12): tested with a fake `adb`
+  and Finder's order of requests: full before and during a copy, streamed
+  files, batches of 512 and 530, a batch that stops half-way, a new batch
+  right after, long uploads, 150 files 8 at a time. **Not tested** on a
+  real Mac: the pop-up, what Finder itself shows, and whether 512 always works.
 - Speed fix (2026-12): tested with a fake `adb` that adds 0.25 s to every
   start. Listing a folder went from 0.5 s to under 0.02 s, and 40 one-file
   lookups from 10.5 s to 0.2 s. Copy, range read, move, copy, delete,

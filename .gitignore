@@ -1,6 +1,5 @@
 # Google adb tools, downloaded on first run
 vendor/
-arriving/
 
 # Logs
 *.log

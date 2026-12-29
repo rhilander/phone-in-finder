@@ -62,15 +62,22 @@ FILES
 - Deleting is PERMANENT (no Trash on the phone). Finder will warn you.
 - Only shared storage (/sdcard) is visible. Android/data is blocked by Android.
 - Big copies: don't unplug until Finder finishes.
-- "NOT ENOUGH SPACE" / "SOME FILES DID NOT COPY": the phone is full (new
-  files are refused below 200 MB free) or stopped taking files. Files that
-  didn't make it are kept in "Phone in Finder - not copied" in your home
-  folder (Finder > Go > Home). Check them before deleting anything, then free
-  up space on the phone and copy them again. After a failure, new files are
-  refused for a minute, so wait a moment before trying again.
-- Moving files (Cmd-drag) deletes them from the Mac. macOS doesn't always
-  tell Finder when a copy failed, so for anything irreplaceable: copy,
-  check, then delete.
+- "TOO MANY FILES AT ONCE": copy 512 files or fewer at a time. macOS stops
+  bigger batches part-way, so the app stops them before anything is copied.
+  Finder may show its own message as well (for example that a file is too
+  large); ignore that one.
+- "YOU DON'T HAVE PERMISSION TO ACCESS SOME OF THE ITEMS" part-way through a
+  big copy: the same macOS limit. Copy the rest in smaller batches.
+- "NOT ENOUGH SPACE": new files are refused when the phone has less than 1 GB
+  free. After a failure they are also refused for a minute, so wait a moment
+  before trying again.
+- EMPTY (0-BYTE) FILES ON THE PHONE: Finder makes an empty file for everything
+  in a batch before copying. If a copy stops, the app removes the ones that
+  weren't reached after about 3 minutes. If you unplug first, they stay: copy
+  those files again. The originals are still on your Mac if you copied.
+- Moving (Cmd-drag) deletes files from the Mac afterwards, and macOS doesn't
+  always tell Finder that a file failed. For anything irreplaceable use a
+  plain drag, which copies, then check and delete the originals yourself.
 - New photos should show up in Google Photos / Gallery within a few
   seconds of the copy finishing (the app asks the phone to index each file).
   If they don't: wait a few seconds and pull down to refresh in Photos. Still
