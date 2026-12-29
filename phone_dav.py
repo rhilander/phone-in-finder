@@ -14,6 +14,7 @@ import argparse
 import mimetypes
 import os
 import posixpath
+import re
 import select
 import shlex
 import shutil
@@ -605,7 +606,8 @@ REFRESH_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".refres
 CACHE_SLOTS = 500       # a little under 512, for folders and other extras
 CACHE_AGE = 3960.0      # seconds an entry can stay: an hour plus a clean-up round
 SMALL_READ = 16 * 1024  # macOS reads this much at once, so it can't be cut off
-UNSURE_READ = 1 * MB    # a cut-off this close to the end may go unnoticed here
+WHOLE_READ = 32 * MB    # files up to this size are fetched before they are sent
+AWAY = 300              # seconds nobody touched the Mac before a quiet refresh
 LEFTOVER_MIN = 5        # fewer empty files than this may be meant to be there
 
 
@@ -616,6 +618,16 @@ def notify(text):
                           'display notification (item 1 of a) with title "Phone in Finder"',
                           "-e", "end run", text],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def away():
+    """Seconds since the keyboard, trackpad or mouse was used (0: unknown)."""
+    try:
+        out = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4", "-r"], timeout=10,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        return min(int(n) for n in re.findall(rb'"HIDIdleTime" = (\d+)', out)) / 1e9
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
 
 
 def alert(title, text):
@@ -648,6 +660,7 @@ class Fs(object):
         self.last_upload = 0       # when file data last arrived
         self.too_big = False       # this batch was refused for its size
         self.last_read = 0         # when file data was last sent to the Mac
+        self.quiet_asked = 0       # when a quiet refresh was last asked for
         self.want_refresh = False  # mount the drive again to empty the cache
         self.batch = 0             # empty files made in a row, before any data
         self.batch_lock = threading.Lock()
@@ -793,7 +806,8 @@ class Fs(object):
             first = refuse and not self.too_big
             self.too_big = self.too_big or refuse
         if first and full:
-            note("stopped: macOS's cache has partly read files in it")
+            note("stopped: %d of the %d files in macOS's cache were partly read"
+                 % (sum(e[1] for e in list(self.opened.values())), len(self.opened)))
             self.want_refresh = True
             alert("Please copy again in a moment",
                   "The phone drive needs a quick refresh, or macOS would stop this copy "
@@ -906,12 +920,29 @@ class Fs(object):
         note("asking for a refresh of the drive")
         open(REFRESH_FLAG, "w").close()
 
+    def ask_quiet_refresh(self):
+        """If the next copy might need a refresh, does it early, while nobody
+        is using the Mac. Skipped by the watcher if a file is open."""
+        now = time.time()
+        with self.batch_lock:
+            if self.active or self.placeholders or now - self.quiet_asked < 600 \
+                    or now - max(self.last_change, self.last_read) < 60 \
+                    or not self._cache_trouble(BIG_BATCH):
+                return
+        if away() < AWAY:
+            return
+        self.quiet_asked = now
+        note("asking for a quiet refresh of the drive")
+        with open(REFRESH_FLAG, "w") as f:
+            f.write("quiet\n")
+
     def watch_leftovers(self):
         while True:
             time.sleep(5)
             try:
                 self.clean_leftovers()
                 self.ask_refresh()
+                self.ask_quiet_refresh()
             except Exception as e:
                 note("failed: removing leftovers: %s" % e)
 
@@ -964,6 +995,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "PhoneDAV/1.0"
     fs = None  # set at startup
+    _sent = None  # the last file sent in full on this connection
     quiet = True
 
     def log_message(self, fmt, *args):
@@ -1047,6 +1079,17 @@ class Handler(BaseHTTPRequestHandler):
         # Drop connections nobody uses; each one holds a thread and an open
         # file. Only the wait between requests is limited, never a transfer.
         self.connection.settimeout(IDLE)
+        if self._sent:
+            # Did the Mac read all of the last file? It closes the connection
+            # if it didn't, and otherwise keeps it for the next request.
+            p, self._sent = self._sent, None
+            try:
+                ready = select.select([self.connection], [], [], 1)[0]
+                kept = not ready or bool(self.connection.recv(1, socket.MSG_PEEK))
+            except OSError:
+                kept = False
+            if kept:
+                self.fs.note_open(p, False)
         BaseHTTPRequestHandler.handle_one_request(self)
 
     def parse_request(self):
@@ -1190,6 +1233,14 @@ class Handler(BaseHTTPRequestHandler):
             length, code = end - start + 1, 206
             extra["Content-Range"] = "bytes %d-%d/%d" % (start, end, e.size)
         total = length if length is not None else e.size
+        chunks = None
+        if self.command == "GET" and SMALL_READ < total <= WHOLE_READ and not is_junk(p):
+            # Fetch it all first, so the Mac gets it in an instant. Sent at the
+            # phone's speed, previews close the file before it has all arrived.
+            data = b"".join(self.fs.read(p, start, total))
+            if len(data) != total:
+                raise FsError(500, "the phone sent %d of %d bytes" % (len(data), total))
+            chunks = [data]
         ctype = mimetypes.guess_type(p)[0] or "application/octet-stream"
         self.send_response(code)
         self.send_header("Content-Length", str(total))
@@ -1202,12 +1253,12 @@ class Handler(BaseHTTPRequestHandler):
         sent = 0
         # Until we know better: also when the Mac stops reading (an exception).
         self.fs.note_open(p, e.size > SMALL_READ)
-        for chunk in self.fs.read(p, start, total):
+        for chunk in chunks or self.fs.read(p, start, total):
             self.wfile.write(chunk)
             sent += len(chunk)
             self.fs.last_read = time.time()
-        if sent == total and total > UNSURE_READ and start + total == e.size:
-            self.fs.note_open(p, False)
+        if sent == total and start + total == e.size:
+            self._sent = p  # see handle_one_request
         if sent != total:  # promised more than we delivered: drop the connection
             note("failed: GET %s sent %d of %d bytes" % (p, sent, total))
             self.close_connection = True
