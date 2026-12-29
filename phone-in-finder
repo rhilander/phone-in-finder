@@ -68,6 +68,7 @@ start_server() {
   local ADB; ADB="$(find_adb)"; [ -z "$ADB" ] && return 2
   local serial="$1"; shift
   stop_server
+  rm -f "$HERE/.refresh"
   local extra=""; [ -f "$HERE/readonly" ] && extra="--readonly"
   # Keep the previous log: replugging the phone restarts the server.
   [ -f "$LOG" ] && mv -f "$LOG" "$HERE/server.old.log"
@@ -144,6 +145,12 @@ watch() {
   "$ADB" start-server >/dev/null 2>&1
   while true; do
     now="$(phone_state "$ADB")"
+    # The server asks for this when macOS's file cache would break a big copy.
+    # Treat it as if the phone had just been plugged in again.
+    if [ -f "$HERE/.refresh" ]; then
+      rm -f "$HERE/.refresh"
+      case "$last" in device*) cancel_mount; unmount_all; stop_server; last="";; esac
+    fi
     if [ "$now" != "$last" ]; then
       read -r state serial <<< "$now"
       if [ "${last%% *}" = "device" ]; then

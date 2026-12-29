@@ -463,7 +463,8 @@ class AdbBackend(object):
 
     def read(self, p, start, length):
         f = shlex.quote(self._dev(p))
-        cmd = "tail -c +%d %s" % (start + 1, f)
+        # Without 2>/dev/null, an error message would arrive as file data.
+        cmd = "tail -c +%d %s 2>/dev/null" % (start + 1, f)
         if length is not None:
             cmd += " | head -c %d" % length
         proc = subprocess.Popen(self._base() + ["exec-out", cmd], stdout=subprocess.PIPE,
@@ -593,9 +594,18 @@ RESERVE = 1024 * MB     # refuse new files when the phone has less than this fre
 MARGIN = 10 * MB        # room to leave on the phone after a file of known size
 EARLY = 64 * MB         # files this big are refused before their data is sent
 PAUSE = 60.0            # seconds new files are refused after a failed upload
-BIG_BATCH = 512         # most files per copy; macOS itself gave up at about 530
+BIG_BATCH = 512         # most files per copy; see "Batches over 512" in NOTES.md
 STOPPED_IDLE = 10.0     # the same as LEFTOVER_IDLE, after refusing a big batch
 LEFTOVER_IDLE = 180.0   # seconds without activity before leftovers are removed
+# macOS keeps the last 512 opened files in a cache for an hour. A file that was
+# only partly read (Finder does that for previews) stays there marked
+# "append only", and once the cache is full and reaches that entry, the next
+# write fails with "Operation not permitted". See "Previews" in NOTES.md.
+REFRESH_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".refresh")
+CACHE_SLOTS = 500       # a little under 512, for folders and other extras
+CACHE_AGE = 3960.0      # seconds an entry can stay: an hour plus a clean-up round
+SMALL_READ = 16 * 1024  # macOS reads this much at once, so it can't be cut off
+UNSURE_READ = 1 * MB    # a cut-off this close to the end may go unnoticed here
 LEFTOVER_MIN = 5        # fewer empty files than this may be meant to be there
 
 
@@ -635,9 +645,14 @@ class Fs(object):
         self.cleaned = set()       # leftovers we removed from the phone
         self.active = 0            # uploads running now
         self.last_change = time.time()
+        self.last_upload = 0       # when file data last arrived
         self.too_big = False       # this batch was refused for its size
+        self.last_read = 0         # when file data was last sent to the Mac
+        self.want_refresh = False  # mount the drive again to empty the cache
         self.batch = 0             # empty files made in a row, before any data
         self.batch_lock = threading.Lock()
+        # Our picture of macOS's cache, oldest first: path -> [time, partly read]
+        self.opened = {}
         self.paused_until = 0      # new files are refused until then
         self.junk = {}
         self.cache = {}
@@ -734,7 +749,35 @@ class Fs(object):
             with self.batch_lock:
                 self.active -= 1
                 self.last_change = time.time()
+                if total != 0:
+                    self.last_upload = self.last_change
             self.invalidate()
+
+    def copying(self):
+        """True while Finder is copying files to the phone."""
+        with self.batch_lock:
+            return bool(self.active or any(self.placeholders.values())
+                        or (self.last_upload and time.time() - self.last_upload < 5))
+
+    def note_open(self, p, partly):
+        """Remembers that macOS has p in its cache."""
+        if is_junk(p):
+            return
+        with self.batch_lock:
+            old = self.opened.get(p)
+            if old:  # keeps its place in the queue
+                old[0], old[1] = time.time(), partly
+            else:
+                self.opened[p] = [time.time(), partly]
+
+    def _cache_trouble(self, count):
+        """Would copying `count` more files push a partly read one out of
+        macOS's cache? Called with batch_lock held."""
+        now = time.time()
+        for q in [q for q, (t, _) in self.opened.items() if now - t > CACHE_AGE]:
+            del self.opened[q]
+        out = len(self.opened) + count - CACHE_SLOTS
+        return out > 0 and any(e[1] for e in list(self.opened.values())[:out])
 
     def _create(self, p, chunks, is_new):
         # Finder first makes an empty file. An error here is always shown and
@@ -745,18 +788,27 @@ class Fs(object):
             new = is_new and p not in self.reached
             if time.time() - self.last_change > 20:
                 self.batch = 0     # a new copy, even if the last one left files
-            refuse = new and (self.too_big or self.batch >= BIG_BATCH)
+            full = new and not self.too_big and self._cache_trouble(self.batch + 1)
+            refuse = new and (self.too_big or full or self.batch >= BIG_BATCH)
             first = refuse and not self.too_big
             self.too_big = self.too_big or refuse
-        if first:
+        if first and full:
+            note("stopped: macOS's cache has partly read files in it")
+            self.want_refresh = True
+            alert("Please copy again in a moment",
+                  "The phone drive needs a quick refresh, or macOS would stop this copy "
+                  "part-way. Nothing was copied, and your files are still where they were.\n\n"
+                  "Phone will disappear from Finder and come back in about 20 seconds. Then "
+                  "copy again. If it doesn't come back, unplug the phone and plug it in again.")
+        elif first:
             note("stopped: a batch of more than %d files" % BIG_BATCH)
             alert("Too many files at once",
-                  "macOS can't reliably copy more than about %d files to the phone in one go: "
-                  "it stops part-way with a misleading error. So this copy was stopped before "
+                  "macOS can stop part-way through copies of more than about %d files to the "
+                  "phone, with a misleading error. So this copy was stopped before "
                   "it started, and your files are still where they were.\n\n"
                   "Copy them again in batches of %d or fewer." % (BIG_BATCH, BIG_BATCH // 100 * 100))
         if refuse:
-            raise FsError(413, "more than %d files in one batch" % BIG_BATCH)
+            raise FsError(413, "this batch was stopped before it started")
         # A batch makes hundreds of these in a row, so with plenty of room
         # don't ask the phone every time.
         t, d = self._disk
@@ -775,6 +827,7 @@ class Fs(object):
 
     def _upload(self, p, chunks, total, refuse):
         self.batch = 0  # done making empty files: this batch is under way
+        self.note_open(p, False)
         try:
             free = self.free() if total > 0 else None
             if free is not None and total > free - MARGIN:
@@ -842,11 +895,23 @@ class Fs(object):
                        "Their empty copies were removed from the phone." % n)
         return n
 
+    def ask_refresh(self):
+        """Asks the watcher (phone-in-finder watch) to mount the drive again,
+        once the leftovers of the stopped copy are gone."""
+        with self.batch_lock:
+            if not self.want_refresh or self.too_big or self.active \
+                    or time.time() - max(self.last_change, self.last_read) < STOPPED_IDLE:
+                return  # not while anything is being copied, either way
+            self.want_refresh = False
+        note("asking for a refresh of the drive")
+        open(REFRESH_FLAG, "w").close()
+
     def watch_leftovers(self):
         while True:
             time.sleep(5)
             try:
                 self.clean_leftovers()
+                self.ask_refresh()
             except Exception as e:
                 note("failed: removing leftovers: %s" % e)
 
@@ -919,7 +984,7 @@ class Handler(BaseHTTPRequestHandler):
         # stopped. 404 is normal (Finder asks about files that don't exist).
         if code < 400 and self.command in ("PUT", "MKCOL", "MOVE", "COPY", "DELETE"):
             note("%s %s -> %d" % (self.command, unquote(self.path), code))
-        if code >= 400 and code != 404:
+        if code >= 400 and code != 404 and not (code == 423 and self.command == "GET"):
             note("failed: %s %s -> %d %s" % (self.command, unquote(self.path), code,
                                              body.decode("utf-8", "replace")))
         self._answered = True
@@ -1103,6 +1168,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, b"not found", ctype="text/plain")
         if e.is_dir:
             return self.reply(200, b"", ctype="text/html")
+        if e.size > SMALL_READ and not is_junk(p) and self.fs.copying():
+            # Finder wants previews of the files it is copying, and stops
+            # reading as soon as it has enough. Refusing keeps partly read
+            # files out of macOS's cache; it asks again later.
+            return self.reply(423, b"busy copying", ctype="text/plain")
         start, length, code = 0, None, 200
         rng = self.headers.get("Range", "")
         extra = {"Accept-Ranges": "bytes",
@@ -1130,9 +1200,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "HEAD":
             return
         sent = 0
+        # Until we know better: also when the Mac stops reading (an exception).
+        self.fs.note_open(p, e.size > SMALL_READ)
         for chunk in self.fs.read(p, start, total):
             self.wfile.write(chunk)
             sent += len(chunk)
+            self.fs.last_read = time.time()
+        if sent == total and total > UNSURE_READ and start + total == e.size:
+            self.fs.note_open(p, False)
         if sent != total:  # promised more than we delivered: drop the connection
             note("failed: GET %s sent %d of %d bytes" % (p, sent, total))
             self.close_connection = True
