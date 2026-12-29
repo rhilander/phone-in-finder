@@ -62,10 +62,6 @@ FILES
 - Deleting is PERMANENT (no Trash on the phone). Finder will warn you.
 - Only shared storage (/sdcard) is visible. Android/data is blocked by Android.
 - Big copies: don't unplug until Finder finishes.
-- "TOO MANY FILES AT ONCE": copy 512 files or fewer at a time. macOS can stop
-  bigger batches part-way, so the app stops them before anything is copied.
-  Finder may show its own message as well (for example that a file is too
-  large); ignore that one.
 - "PLEASE COPY AGAIN IN A MOMENT": the app is refreshing the phone drive so the
   copy won't stop part-way. Wait until Phone is back in Finder, then copy again.
 - "YOU DON'T HAVE PERMISSION TO ACCESS SOME OF THE ITEMS" part-way through a
