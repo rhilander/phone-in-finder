@@ -576,11 +576,8 @@ class AdbBackend(object):
 # --------------------------------------------------------------------------
 # Filesystem layer: caching + macOS junk files kept in RAM (never hit the phone)
 # --------------------------------------------------------------------------
-# macOS looks for this file at the top of a drive, and doesn't make thumbnails
-# of the files on it if it is there. See "Previews" in NOTES.md.
-NO_THUMBS = "/.ql_disablethumbnails"
 JUNK_NAMES = {".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd", ".hidden",
-              ".metadata_never_index", NO_THUMBS[1:], "Icon\r", ".localized", ".TemporaryItems"}
+              ".metadata_never_index", "Icon\r", ".localized", ".TemporaryItems"}
 
 
 def is_junk(path):
@@ -609,6 +606,8 @@ CACHE_SLOTS = 500       # a little under 512, for folders and other extras
 CACHE_AGE = 3960.0      # seconds an entry can stay: an hour plus a clean-up round
 SMALL_READ = 16 * 1024  # macOS reads this much at once, so it can't be cut off
 WHOLE_READ = 32 * MB    # files up to this size are fetched before they are sent
+REPAIR_WAIT = 40        # seconds a copy may wait for a repair (see "Previews")
+KEEP_FREE = 10 * 1024 * MB  # Mac disk space a repair must leave free
 AWAY = 300              # seconds nobody touched the Mac before a quiet refresh
 LEFTOVER_MIN = 5        # fewer empty files than this may be meant to be there
 
@@ -657,8 +656,12 @@ class Fs(object):
     # Finder fall back to asking the phone about files one by one.
     TTL = 15.0
 
-    def __init__(self, backend, readonly=False):
+    def __init__(self, backend, readonly=False, mount=None):
         self.b, self.readonly = backend, readonly
+        self.mount = mount         # where the Mac has this drive mounted
+        self.repairing = None      # file being read in full to repair it
+        self.tries = {}            # path -> failed repairs
+        self.uploading = 0         # uploads with data running now
         # Empty files Finder made that have no data yet. Finder makes one for
         # every file in a batch first, then for each file deletes it, makes
         # it again and sends the data. True: not reached yet.
@@ -677,7 +680,7 @@ class Fs(object):
         # Our picture of macOS's cache, oldest first: path -> [time, partly read]
         self.opened = {}
         self.paused_until = 0      # new files are refused until then
-        self.junk = {NO_THUMBS: b""}  # not on the phone, only shown to the Mac
+        self.junk = {}
         self.cache = {}
         self.loading = {}  # folder -> Event, while one request lists it
         self.gen = 0       # bumped by invalidate(), so stale listings aren't stored
@@ -812,6 +815,12 @@ class Fs(object):
             if time.time() - self.last_change > 20:
                 self.batch = 0     # a new copy, even if the last one left files
             full = new and not self.refused and self._cache_trouble(self.batch + 1)
+        end = time.time() + REPAIR_WAIT
+        while full and self.to_repair() and time.time() < end:
+            time.sleep(0.5)
+            with self.batch_lock:
+                full = not self.refused and self._cache_trouble(self.batch + 1)
+        with self.batch_lock:
             refuse = new and (self.refused or full)
             first = refuse and not self.refused
             self.refused = self.refused or refuse
@@ -842,7 +851,69 @@ class Fs(object):
                 self.batch += new
             self.reached.discard(p)
 
+    def to_repair(self):
+        """Files macOS has only partly read, that are worth repairing."""
+        if not self.mount:
+            return []
+        now = time.time()
+        with self.batch_lock:
+            return [p for p, (t, partly) in self.opened.items()
+                    if partly and now - t < CACHE_AGE and self.tries.get(p, 0) < 3]
+
+    def repair(self):
+        """Reads partly read files in full through the mounted drive. macOS
+        then fetches the rest and takes the "append only" mark off its copy,
+        so the file can't break a later copy. Runs while Finder makes the
+        empty files for a batch too, but not once data is being sent."""
+        for p in self.to_repair():
+            now = time.time()
+            if self.uploading or now - self.last_upload < 5:
+                return
+            if now - self.last_read < 3 and not self.placeholders:
+                return  # Finder is still loading previews
+            e = self.b.stat(p)
+            if e is None:  # deleted: macOS has dropped it too
+                with self.batch_lock:
+                    self.opened.pop(p, None)
+                continue
+            ok = False
+            if e.size < shutil.disk_usage(os.path.dirname(self.mount)).free - KEEP_FREE:
+                self.repairing = p
+                try:
+                    proc = subprocess.Popen(["/bin/cat", self.mount + p], stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    try:
+                        ok = proc.wait(60 + e.size / (5 * MB)) == 0
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                finally:
+                    self.repairing = None
+            if ok:
+                self.tries.pop(p, None)
+                self.note_open(p, False)
+                note("repaired: %s" % p)
+            else:
+                self.tries[p] = self.tries.get(p, 0) + 1
+                note("failed: repairing %s (try %d)" % (p, self.tries[p]))
+
+    def watch_repairs(self):
+        while True:
+            time.sleep(2)
+            try:
+                self.repair()
+            except Exception as e:
+                note("failed: repairing: %s" % e)
+
     def _upload(self, p, chunks, total, refuse):
+        with self.batch_lock:
+            self.uploading += 1
+        try:
+            self._send(p, chunks, total, refuse)
+        finally:
+            with self.batch_lock:
+                self.uploading -= 1
+
+    def _send(self, p, chunks, total, refuse):
         self.batch = 0  # done making empty files: this batch is under way
         self.note_open(p, False)
         try:
@@ -1218,15 +1289,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, b"not found", ctype="text/plain")
         if e.is_dir:
             return self.reply(200, b"", ctype="text/html")
-        if e.size > SMALL_READ and not is_junk(p) and self.fs.copying():
+        if e.size > SMALL_READ and not is_junk(p) and self.fs.copying() \
+                and p != self.fs.repairing:
             # Finder wants previews of the files it is copying, and stops
             # reading as soon as it has enough. Refusing keeps partly read
             # files out of macOS's cache; it asks again later.
             return self.reply(423, b"busy copying", ctype="text/plain")
         start, length, code = 0, None, 200
         rng = self.headers.get("Range", "")
+        modified = formatdate(e.mtime, usegmt=True)
+        if self.headers.get("If-Range", modified) != modified:
+            rng = ""  # the file has changed: send all of it
         extra = {"Accept-Ranges": "bytes",
-                 "Last-Modified": formatdate(e.mtime, usegmt=True)}
+                 "Last-Modified": modified}
         if rng.startswith("bytes=") and e.size > 0:
             a, _, b = rng[6:].split(",")[0].partition("-")
             if a == "":
@@ -1421,6 +1496,7 @@ def main():
     ap.add_argument("--adb", help="path to adb")
     ap.add_argument("--serial", help="adb device serial (if several are connected)")
     ap.add_argument("--root", default="/sdcard", help="phone folder to expose (default /sdcard)")
+    ap.add_argument("--mount", help="folder the Mac mounts this drive on")
     ap.add_argument("--readonly", action="store_true", help="block copy-to/edit/delete")
     ap.add_argument("--no-media-scan", action="store_true",
                     help="don't ask the phone to index changed files for Photos/Gallery")
@@ -1435,10 +1511,11 @@ def main():
         if not adb:
             sys.exit("adb not found. Run: ./phone-in-finder setup")
         backend = AdbBackend(adb, a.root, a.serial, media_scan=not a.no_media_scan)
-    Handler.fs = Fs(backend, a.readonly)
+    Handler.fs = Fs(backend, a.readonly, a.mount)
     Handler.quiet = not a.verbose
     srv = Server(("127.0.0.1", a.port), Handler)
     threading.Thread(target=Handler.fs.watch_leftovers, daemon=True).start()
+    threading.Thread(target=Handler.fs.watch_repairs, daemon=True).start()
     # Phone.localhost resolves to both ::1 (IPv6) and 127.0.0.1. macOS tries
     # ::1 first; answer there too rather than making it fall back, which
     # coincided with its first mount request stalling for the kernel's full

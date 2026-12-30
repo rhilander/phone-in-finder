@@ -77,18 +77,21 @@ collaborators.
   Finder closes the file. Bigger ones (videos) can still get marked; if
   so, the drive is refreshed quietly once nobody has touched the Mac for
   5 minutes (`ask_quiet_refresh`), unless a file on it is open.
-  Even 3 marked files stopped a copy of 1,144 (2026-12-29), and opening the
-  folder was enough to mark them. So the drive now says it doesn't want
-  thumbnails: the Mac's log showed it looking for `/.ql_disablethumbnails` at the
-  top of the drive, and the server now answers that it exists (`NO_THUMBS`).
-  Apple doesn't document this file, so check that the log no longer shows a
-  burst of `GET`s when the folder is opened.
+  Even 3 marked files stopped copies of 1,144 and 1,231 (2026-12-29 and 30),
+  and opening the folder was enough to mark them. Serving
+  `/.ql_disablethumbnails`, which macOS looks for, didn't stop the previews.
+  So the server now repairs marked files (`repair`): it reads each one in full
+  through the mounted drive. According to the webdavfs source macOS then asks
+  for the missing part and clears the mark (`webdav_requestqueue.c`). This
+  runs a few seconds after previews stop and while Finder makes a batch's empty
+  files; the copy waits up to 40 s for it (`REPAIR_WAIT`). The pop-up only
+  comes if repairs fail. server.log has a `repaired:` line for each file.
 - **No limit on the number of files per copy.** For a day in 2026-12 batches
   over 512 were refused, before the cause above was known. Removed on request.
   Going past 512 works as long as the oldest files in macOS's cache aren't
   partly read: in the first failed run, files 513 to 532 took the places of
   clean ones without trouble. The Mac is kept awake (`caffeinate`) while files
-  are being copied.
+  are being copied. Copies of 1,144 and 1,483 files worked on a real Mac.
 - **How Finder copies a batch** (seen in the same log): it first makes an empty
   file for *every* item, then for each one deletes it, makes it again and
   sends the data. So a copy that stops leaves empty files for everything it
@@ -260,7 +263,7 @@ folder.
   and Finder's order of requests: full before and during a copy, streamed
   files, batches of 530 and 1,200, a batch that stops half-way, a new batch
   right after, long uploads, 150 files 8 at a time. **Not tested** on a
-  real Mac: the pop-up, what Finder itself shows, and copies of over 1,000 files.
+  real Mac: the pop-up, what Finder itself shows, and repairing files.
 - Speed fix (2026-12): tested with a fake `adb` that adds 0.25 s to every
   start. Listing a folder went from 0.5 s to under 0.02 s, and 40 one-file
   lookups from 10.5 s to 0.2 s. Copy, range read, move, copy, delete,
