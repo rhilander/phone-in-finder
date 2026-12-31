@@ -601,7 +601,9 @@ LEFTOVER_IDLE = 180.0   # seconds without activity before leftovers are removed
 # only partly read (Finder does that for previews) stays there marked
 # "append only", and once the cache is full and reaches that entry, the next
 # write fails with "Operation not permitted". See "Previews" in NOTES.md.
-REFRESH_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".refresh")
+HERE = os.path.dirname(os.path.abspath(__file__))
+REFRESH_FLAG = os.path.join(HERE, ".refresh")
+HELPER = os.path.join(HERE, "Phone in Finder Helper.app")
 CACHE_SLOTS = 500       # a little under 512, for folders and other extras
 CACHE_AGE = 3960.0      # seconds an entry can stay: an hour plus a clean-up round
 SMALL_READ = 16 * 1024  # macOS reads this much at once, so it can't be cut off
@@ -659,7 +661,9 @@ class Fs(object):
     def __init__(self, backend, readonly=False, mount=None):
         self.b, self.readonly = backend, readonly
         self.mount = mount         # where the Mac has this drive mounted
-        self.repairing = None      # file being read in full to repair it
+        self.repairing = set()     # files being read in full to repair them
+        self.bad_repairs = 0       # runs in a row that repaired nothing
+        self.cant_repair = False   # for example: the user said no to macOS
         self.tries = {}            # path -> failed repairs
         self.uploading = 0         # uploads with data running now
         # Empty files Finder made that have no data yet. Finder makes one for
@@ -814,12 +818,16 @@ class Fs(object):
             new = is_new and p not in self.reached
             if time.time() - self.last_change > 20:
                 self.batch = 0     # a new copy, even if the last one left files
-            full = new and not self.refused and self._cache_trouble(self.batch + 1)
+            # If it can't be repaired, say so at the first file, while the user
+            # is still there, and not after hundreds of empty files.
+            full = new and not self.refused and (self._cache_trouble(self.batch + 1)
+                                                 or self._stuck())
         end = time.time() + REPAIR_WAIT
         while full and self.to_repair() and time.time() < end:
             time.sleep(0.5)
             with self.batch_lock:
-                full = not self.refused and self._cache_trouble(self.batch + 1)
+                full = not self.refused and (self._cache_trouble(self.batch + 1)
+                                             or self._stuck())
         with self.batch_lock:
             refuse = new and (self.refused or full)
             first = refuse and not self.refused
@@ -853,48 +861,77 @@ class Fs(object):
 
     def to_repair(self):
         """Files macOS has only partly read, that are worth repairing."""
-        if not self.mount:
+        if not self.mount or self.cant_repair or not os.path.isdir(HELPER):
             return []
         now = time.time()
         with self.batch_lock:
-            return [p for p, (t, partly) in self.opened.items()
-                    if partly and now - t < CACHE_AGE and self.tries.get(p, 0) < 3]
+            return [p for p, (t, partly) in self.opened.items() if partly
+                    and now - t < CACHE_AGE and self.tries.get(p, 0) < 3 and "\n" not in p]
 
     def repair(self):
-        """Reads partly read files in full through the mounted drive. macOS
+        """Has partly read files read in full through the mounted drive. macOS
         then fetches the rest and takes the "append only" mark off its copy,
         so the file can't break a later copy. Runs while Finder makes the
-        empty files for a batch too, but not once data is being sent."""
-        for p in self.to_repair():
-            now = time.time()
-            if self.uploading or now - self.last_upload < 5:
-                return
-            if now - self.last_read < 3 and not self.placeholders:
-                return  # Finder is still loading previews
+        empty files for a batch too, but not once data is being sent.
+
+        The helper app does the reading: macOS only lets a program read files
+        on the drive if the user has allowed it, and asks that for an app."""
+        todo = self.to_repair()
+        now = time.time()
+        if not todo or self.uploading or now - self.last_upload < 5:
+            return
+        if now - self.last_read < 3 and not self.placeholders:
+            return  # Finder is still loading previews
+        room = shutil.disk_usage(HERE).free - KEEP_FREE
+        paths, size = [], 0
+        for p in todo:
             e = self.b.stat(p)
             if e is None:  # deleted: macOS has dropped it too
                 with self.batch_lock:
                     self.opened.pop(p, None)
-                continue
-            ok = False
-            if e.size < shutil.disk_usage(os.path.dirname(self.mount)).free - KEEP_FREE:
-                self.repairing = p
-                try:
-                    proc = subprocess.Popen(["/bin/cat", self.mount + p], stdin=subprocess.DEVNULL,
-                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    try:
-                        ok = proc.wait(60 + e.size / (5 * MB)) == 0
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                finally:
-                    self.repairing = None
-            if ok:
+            elif size + e.size < room:
+                paths.append(p)
+                size += e.size
+        if not paths:
+            return
+        done_file = os.path.join(HERE, ".repair-done")
+        with open(os.path.join(HERE, ".repair-list"), "w") as f:
+            f.writelines(self.mount + p + "\n" for p in paths)
+        open(done_file, "w").close()
+        self.repairing = set(paths)
+        try:
+            # The time limit leaves room to answer macOS's question.
+            subprocess.run(["open", "-g", "-W", HELPER], timeout=300 + size / (5 * MB),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            self.repairing = set()
+        with open(done_file, errors="replace") as f:
+            result = {r[1]: r for r in (line.rstrip("\n").split("\t") for line in f)
+                      if len(r) == 3}
+        good = 0
+        for p in paths:
+            r = result.get(self.mount + p, ["no", "", "no answer from the helper"])
+            if r[0] == "ok":
+                good += 1
                 self.tries.pop(p, None)
                 self.note_open(p, False)
-                note("repaired: %s" % p)
             else:
                 self.tries[p] = self.tries.get(p, 0) + 1
-                note("failed: repairing %s (try %d)" % (p, self.tries[p]))
+                note("failed: repairing %s (try %d): %s" % (p, self.tries[p], r[2]))
+        note("repaired: %d of %d partly read files" % (good, len(paths)))
+        self.bad_repairs = 0 if good else self.bad_repairs + 1
+        if self.bad_repairs >= 2:
+            self.cant_repair = True
+            note("repairs don't work, so copies are stopped early instead")
+
+    def _stuck(self):
+        """Repairs don't work and there is something to repair. Called with
+        batch_lock held."""
+        now = time.time()
+        return self.cant_repair and any(partly and now - t < CACHE_AGE
+                                        for t, partly in self.opened.values())
 
     def watch_repairs(self):
         while True:
@@ -1290,7 +1327,7 @@ class Handler(BaseHTTPRequestHandler):
         if e.is_dir:
             return self.reply(200, b"", ctype="text/html")
         if e.size > SMALL_READ and not is_junk(p) and self.fs.copying() \
-                and p != self.fs.repairing:
+                and p not in self.fs.repairing:
             # Finder wants previews of the files it is copying, and stops
             # reading as soon as it has enough. Refusing keeps partly read
             # files out of macOS's cache; it asks again later.

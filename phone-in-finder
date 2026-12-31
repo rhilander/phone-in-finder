@@ -211,6 +211,35 @@ remove_legacy() {
   rm -rf "$HOME/Library/Application Support/PixelFinder" "$old"
 }
 
+# A tiny app that reads files on the phone drive to the end, which repairs the
+# ones Finder left half-loaded (see "Previews" in NOTES.md). It is an app so that
+# macOS can ask the user whether to allow this. Only built again when HELPER_V
+# changes: macOS forgets the answer for an app that has changed.
+HELPER="$APP/$NAME Helper.app"
+HELPER_ID="com.phoneinfinder.helper"
+HELPER_V=1
+build_helper() {
+  local res="$HELPER/Contents/Resources" plist="$HELPER/Contents/Info.plist"
+  [ "$(cat "$res/version" 2>/dev/null)" = "$HELPER_V" ] && return
+  rm -rf "$HELPER"
+  osacompile -o "$HELPER" -e 'do shell script "/bin/bash " & quoted form of ((POSIX path of (path to me)) & "Contents/Resources/repair.sh")' || return 1
+  cat > "$res/repair.sh" <<'SH'
+#!/bin/bash
+# Reads each file named in .repair-list to the end and throws the data away.
+HERE="$(cd "$(dirname "$0")/../../.." && pwd)"
+while IFS= read -r f; do
+  if err="$(/bin/cat "$f" 2>&1 >/dev/null)"; then printf 'ok\t%s\t\n' "$f"
+  else printf 'no\t%s\t%s\n' "$f" "${err##*: }"; fi
+done < "$HERE/.repair-list" > "$HERE/.repair-done"
+exit 0
+SH
+  plutil -replace CFBundleIdentifier -string "$HELPER_ID" "$plist" &&
+  plutil -replace LSUIElement -bool true "$plist" &&
+  plutil -replace NSNetworkVolumesUsageDescription -string "This lets it finish loading photos on your phone that Finder only partly loaded, so big copies to the phone don't fail." "$plist" &&
+  echo "$HELPER_V" > "$res/version" &&
+  codesign --force --sign - "$HELPER" 2>/dev/null || { rm -rf "$HELPER"; return 1; }
+}
+
 install_agent() {
   [ -x "$HERE/vendor/platform-tools/adb" ] || setup
   remove_legacy; unmount_all; stop_server   # clear any manual session so the port is free
@@ -218,6 +247,7 @@ install_agent() {
   cp "$HERE/phone-in-finder" "$HERE/phone_dav.py" "$HERE/TROUBLESHOOTING.txt" "$APP/" 2>/dev/null
   rm -rf "$APP/vendor"; cp -R "$HERE/vendor" "$APP/vendor"
   chmod +x "$APP/phone-in-finder"
+  build_helper || echo "Couldn't make the helper app. Big copies may ask you to paste again."
   cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -240,6 +270,7 @@ uninstall_agent() {
   [ -f "$APP/.server.pid" ] && kill "$(cat "$APP/.server.pid")" 2>/dev/null
   stop_server
   remove_legacy
+  tccutil reset SystemPolicyNetworkVolumes "$HELPER_ID" >/dev/null 2>&1  # forget its permission
   rm -rf "$APP"
   echo "$NAME removed."
 }

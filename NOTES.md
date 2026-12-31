@@ -84,14 +84,21 @@ collaborators.
   through the mounted drive. According to the webdavfs source macOS then asks
   for the missing part and clears the mark (`webdav_requestqueue.c`). This
   runs a few seconds after previews stop and while Finder makes a batch's empty
-  files; the copy waits up to 40 s for it (`REPAIR_WAIT`). The pop-up only
-  comes if repairs fail. server.log has a `repaired:` line for each file.
+  files; the copy waits up to 40 s for it (`REPAIR_WAIT`).
+  macOS's privacy protection doesn't let the background server read files on a
+  network drive ("System Policy: cat deny file-read-data" in the system log),
+  and doesn't ask the user either; the same read works from Terminal. So
+  `install` builds a small app, "Phone in Finder Helper" (`build_helper`), that
+  does the reading, because macOS asks the user about apps. The server lists
+  the files in `.repair-list`, and the helper answers in `.repair-done`.
+  If two runs in a row repair nothing, for example because the user said no,
+  copies are stopped at their first file instead (`_stuck`), with the pop-up.
 - **No limit on the number of files per copy.** For a day in 2026-12 batches
   over 512 were refused, before the cause above was known. Removed on request.
   Going past 512 works as long as the oldest files in macOS's cache aren't
   partly read: in the first failed run, files 513 to 532 took the places of
   clean ones without trouble. The Mac is kept awake (`caffeinate`) while files
-  are being copied. Copies of 1,144 and 1,483 files worked on a real Mac.
+  are being copied. Copies of 1,144, 1,231, 1,285 and 1,483 files worked on a real Mac.
 - **How Finder copies a batch** (seen in the same log): it first makes an empty
   file for *every* item, then for each one deletes it, makes it again and
   sends the data. So a copy that stops leaves empty files for everything it
@@ -262,8 +269,11 @@ folder.
 - Failed uploads, big batches and leftovers (2026-12): tested with a fake `adb`
   and Finder's order of requests: full before and during a copy, streamed
   files, batches of 530 and 1,200, a batch that stops half-way, a new batch
-  right after, long uploads, 150 files 8 at a time. **Not tested** on a
-  real Mac: the pop-up, what Finder itself shows, and repairing files.
+  right after, long uploads, 150 files 8 at a time. On a real Mac
+  (2026-12-31) the helper asked for access a few minutes after the install,
+  and then repaired all 67 partly read previews. **Not tested** on a real
+  Mac: a big copy straight after such a repair, with the previews still in
+  the cache.
 - Speed fix (2026-12): tested with a fake `adb` that adds 0.25 s to every
   start. Listing a folder went from 0.5 s to under 0.02 s, and 40 one-file
   lookups from 10.5 s to 0.2 s. Copy, range read, move, copy, delete,
