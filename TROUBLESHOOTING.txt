@@ -67,9 +67,10 @@ FILES
 - "YOU DON'T HAVE PERMISSION TO ACCESS SOME OF THE ITEMS" part-way through a
   copy: older versions could cause this. Reinstall to update. If it still
   happens, unplug the phone, plug it back in and copy the rest.
-- "WOULD LIKE TO ACCESS FILES ON A NETWORK VOLUME": if macOS asks this for
-  python3 or bash, choose Allow. The app reads files on the phone drive to keep
-  big copies from failing.
+- "PHONE IN FINDER HELPER WOULD LIKE TO ACCESS FILES ON A NETWORK VOLUME": choose
+  Allow. The helper finishes loading photos that Finder only partly loaded, so
+  big copies don't get stopped. To change your answer later: System Settings >
+  Privacy & Security > Files & Folders.
 - NO PHOTOS WHILE COPYING: photos on the phone can't be opened, previewed
   or copied to the Mac while files are being copied to the phone. They work again when the copy is done.
 - "NOT ENOUGH SPACE": new files are refused when the phone has less than 1 GB

@@ -84,8 +84,15 @@ collaborators.
   through the mounted drive. According to the webdavfs source macOS then asks
   for the missing part and clears the mark (`webdav_requestqueue.c`). This
   runs a few seconds after previews stop and while Finder makes a batch's empty
-  files; the copy waits up to 40 s for it (`REPAIR_WAIT`). The pop-up only
-  comes if repairs fail. server.log has a `repaired:` line for each file.
+  files; the copy waits up to 40 s for it (`REPAIR_WAIT`).
+  macOS's privacy protection doesn't let the background server read files on a
+  network drive ("System Policy: cat deny file-read-data" in the system log),
+  and doesn't ask the user either; the same read works from Terminal. So
+  `install` builds a small app, "Phone in Finder Helper" (`build_helper`), that
+  does the reading, because macOS asks the user about apps. The server lists
+  the files in `.repair-list`, and the helper answers in `.repair-done`.
+  If two runs in a row repair nothing, for example because the user said no,
+  copies are stopped at their first file instead (`_stuck`), with the pop-up.
 - **No limit on the number of files per copy.** For a day in 2026-12 batches
   over 512 were refused, before the cause above was known. Removed on request.
   Going past 512 works as long as the oldest files in macOS's cache aren't

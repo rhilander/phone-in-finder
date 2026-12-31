@@ -55,7 +55,9 @@ say "Installing (this downloads Google's adb, about 15 MB, the first time) ..."
 
 cat <<'DONE'
 
-All set. If macOS asks about a background item, allow it.
+All set. If macOS asks about a background item, allow it. If it later asks
+whether "Phone in Finder Helper" can access files on a network volume, allow
+that too: it keeps big copies to the phone from being stopped.
 
 Next, on your phone:
   1. Turn on USB debugging (see the README if you haven't done this yet).
