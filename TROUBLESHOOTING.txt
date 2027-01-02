@@ -64,6 +64,12 @@ FILES
 - Big copies: don't unplug until Finder finishes.
 - "PLEASE COPY AGAIN IN A MOMENT": the app is refreshing the phone drive so the
   copy won't stop part-way. Wait until Phone is back in Finder, then copy again.
+- "THE COPY WAS INTERRUPTED", or Finder's "ERROR CODE -8062" in a big copy: the
+  part of macOS that connects Finder to the phone crashed. It is rare, and your
+  files are still where they were. Wait for the app's pop-up and for Phone to
+  come back in Finder, then copy the same files again. When Finder says that
+  files already exist, tick "Apply to All" and click Skip. If Phone doesn't
+  come back, unplug the phone and plug it in again.
 - "YOU DON'T HAVE PERMISSION TO ACCESS SOME OF THE ITEMS" part-way through a
   copy: older versions could cause this. Reinstall to update. If it still
   happens, unplug the phone, plug it back in and copy the rest.

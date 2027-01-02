@@ -86,9 +86,15 @@ class LocalBackend(object):
                 yield b
 
     def write(self, p, chunks, total):
-        with open(self._p(p), "wb") as f:
-            for c in chunks:
-                f.write(c)
+        tmp = part_path(self._p(p))  # a cut-off upload leaves nothing, as with adb
+        try:
+            with open(tmp, "wb") as f:
+                for c in chunks:
+                    f.write(c)
+            os.replace(tmp, self._p(p))
+        except BaseException:
+            os.unlink(tmp)
+            raise
 
     def create(self, p):
         open(self._p(p), "wb").close()
@@ -679,6 +685,9 @@ class Fs(object):
         self.last_read = 0         # when file data was last sent to the Mac
         self.quiet_asked = 0       # when a quiet refresh was last asked for
         self.want_refresh = False  # mount the drive again to empty the cache
+        self.filled = 0            # files of this copy that got their data
+        self.was_mounted = False   # the drive was there when last checked
+        self.lost = False          # the drive went away during a copy
         self.batch = 0             # empty files made in a row, before any data
         self.batch_lock = threading.Lock()
         # Our picture of macOS's cache, oldest first: path -> [time, partly read]
@@ -818,6 +827,8 @@ class Fs(object):
             new = is_new and p not in self.reached
             if time.time() - self.last_change > 20:
                 self.batch = 0     # a new copy, even if the last one left files
+            if new and not self.placeholders:
+                self.filled = 0
             # If it can't be repaired, say so at the first file, while the user
             # is still there, and not after hundreds of empty files.
             full = new and not self.refused and (self._cache_trouble(self.batch + 1)
@@ -981,7 +992,65 @@ class Fs(object):
                        "Don't delete the originals of anything that isn't on the phone.")
             raise
         with self.batch_lock:
-            self.placeholders.pop(p, None)
+            if p in self.placeholders:
+                del self.placeholders[p]
+                self.filled += 1
+
+    def check_mount(self):
+        """Notices that the drive went away in the middle of a copy. macOS's own
+        WebDAV program crashes now and then (see "Crashes" in NOTES.md), and
+        macOS then drops the drive without mounting it again."""
+        if not self.mount or self.lost:
+            return
+        with self.batch_lock:
+            busy = bool(self.placeholders) and (
+                self.active or time.time() - self.last_change < 60)
+        if not busy:  # the user may have ejected it
+            self.was_mounted = False
+            return
+        r = subprocess.run(["mount"], timeout=10, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return
+        there = re.search(rb"^http://\S*localhost:\d+/ on ", r.stdout, re.M) is not None
+        if self.was_mounted and not there:
+            self.lost = True
+            note("the drive went away during a copy")
+        self.was_mounted = there
+
+    def recover(self):
+        """After check_mount found the drive gone: removes every file of the
+        copy that has no data, so that copying again and skipping the files
+        that exist really completes it. Then has the drive mounted again."""
+        with self.batch_lock:
+            if self.active or time.time() - self.last_change < STOPPED_IDLE:
+                return
+            left = list(self.placeholders)
+        # If the phone doesn't answer, this fails and is tried again later.
+        gone = []
+        for i in range(0, len(left), 25):
+            gone += self.b.remove_if_empty(left[i:i + 25])
+        self.invalidate()
+        for d in {posixpath.dirname(p) or "/" for p in left}:
+            names = self._dirlist(d)
+            for p in left:
+                e = names.get(posixpath.basename(p)) if posixpath.dirname(p) == d else None
+                if e is not None and e.size == 0:
+                    raise FsError(500, "an empty file is still there")
+        with self.batch_lock:
+            self.placeholders.clear()
+            self.reached.clear()
+            self.batch = 0
+            self.want_refresh = True
+            self.lost = False
+        self.was_mounted = False
+        note("removed %d empty files; %d files had been copied" % (len(gone), self.filled))
+        alert("The copy was interrupted",
+              "macOS lost its connection to the phone drive. %d files were copied and %d "
+              "were not. Your files are still where they were.\n\n"
+              "Phone will come back in Finder in about 20 seconds. Then copy the same files "
+              "again. When Finder says that files already exist, tick \"Apply to All\" and "
+              "click Skip, so only the missing files are copied." % (self.filled, len(left)))
 
     def clean_leftovers(self):
         """When a copy stops half-way, removes the empty files Finder made for
@@ -1055,7 +1124,11 @@ class Fs(object):
                 if self.copying() and time.time() - awake > 120:
                     awake = time.time()
                     keep_awake()
-                self.clean_leftovers()
+                self.check_mount()
+                if self.lost:
+                    self.recover()
+                else:
+                    self.clean_leftovers()
                 self.ask_refresh()
                 self.ask_quiet_refresh()
             except Exception as e:
