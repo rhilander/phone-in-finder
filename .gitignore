@@ -9,3 +9,6 @@ logs/
 .claude/
 .DS_Store
 __pycache__/
+
+# Left by running the server from here
+.unfinished-*

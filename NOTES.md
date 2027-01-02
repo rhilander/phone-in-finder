@@ -120,8 +120,12 @@ collaborators.
   didn't reach; this may also be where an earlier report of 77 empty files came
   from. When nothing has happened for 3 minutes (10 s after refusing a
   batch), those are removed from the phone (`clean_leftovers`), only if
-  still empty and only if there are 5 or more. If the server restarts first
-  (phone unplugged), they stay.
+  still empty and only if there are 5 or more. The names are also written to
+  `.unfinished-<serial>` as they are made (`remember`). If the server is stopped
+  first (phone unplugged, app reinstalled), the next start removes the ones
+  that are still empty (`finish_last`) before the drive is mounted, and a pop-up
+  says how to finish. On 2027-01-02 an install during a copy left 1,465 empty
+  files that Skip would have treated as copied.
 - **Making empty files is quick.** They go through the open adb shell
   (`create`), not a new `adb` per file, which took about 0.5 s each on a real
   phone, so 700 files took almost 6 minutes before anything was copied.
@@ -293,6 +297,9 @@ folder.
   tools: drive gone while a file is being sent, files with data kept, all others
   removed, one pop-up, a new mount asked for. **Not tested** on a real Mac (to
   try it: `killall webdavfs_agent` during a copy).
+- Empty files after a restart (2027-01): tested with the fake tools: server
+  killed mid-copy, 41 of 62 files empty, a folder gone, a list cut off.
+  **Not tested** on a real Mac.
 - Speed fix (2026-12): tested with a fake `adb` that adds 0.25 s to every
   start. Listing a folder went from 0.5 s to under 0.02 s, and 40 one-file
   lookups from 10.5 s to 0.2 s. Copy, range read, move, copy, delete,

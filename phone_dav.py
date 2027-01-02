@@ -11,6 +11,7 @@ Backends:
   LocalBackend - a plain folder, used for testing without a phone
 """
 import argparse
+import json
 import mimetypes
 import os
 import posixpath
@@ -664,8 +665,13 @@ class Fs(object):
     # Finder fall back to asking the phone about files one by one.
     TTL = 15.0
 
-    def __init__(self, backend, readonly=False, mount=None):
+    def __init__(self, backend, readonly=False, mount=None, device=""):
         self.b, self.readonly = backend, readonly
+        # The empty files of the copy under way, in case this server is stopped
+        # (phone unplugged, app reinstalled) before the copy is complete.
+        self.journal = os.path.join(HERE, ".unfinished-" + re.sub(r"\W", "_", device))
+        self.keep_journal = False
+        self.ready = threading.Event()  # set once those have been dealt with
         self.mount = mount         # where the Mac has this drive mounted
         self.repairing = set()     # files being read in full to repair them
         self.bad_repairs = 0       # runs in a row that repaired nothing
@@ -862,6 +868,8 @@ class Fs(object):
             raise FsError(507, "the phone is full (%d MB free)" % (free // MB))
         for _ in chunks:
             pass
+        if is_new:
+            self.remember(p)
         self.b.create(p)
         with self.batch_lock:
             self.cleaned.discard(p)
@@ -996,6 +1004,69 @@ class Fs(object):
                 del self.placeholders[p]
                 self.filled += 1
 
+    def remember(self, p):
+        try:
+            with open(self.journal, "a") as f:
+                f.write(json.dumps(p) + "\n")
+        except OSError as e:
+            note("failed: writing %s: %s" % (self.journal, e))
+
+    def forget(self):
+        """The copy is over and nothing empty is left of it."""
+        if not self.keep_journal and os.path.exists(self.journal):
+            os.remove(self.journal)
+
+    def remove_empty(self, paths):
+        """Removes those paths that have no data, and makes sure of it. Raises
+        an error if the phone doesn't answer."""
+        gone = []
+        for i in range(0, len(paths), 25):
+            gone += self.b.remove_if_empty(paths[i:i + 25])
+        self.invalidate()
+        wanted = set(paths)
+        for d in {posixpath.dirname(p) or "/" for p in paths}:
+            if d != "/" and self.b.stat(d) is None:
+                if self.b.stat("/") is None:
+                    raise FsError(500, "the phone doesn't answer")
+                continue  # the folder was deleted
+            for n, e in self._dirlist(d).items():
+                if posixpath.join(d, n) in wanted and not e.is_dir and e.size == 0:
+                    raise FsError(500, "an empty file is still there")
+        return gone
+
+    def finish_last(self):
+        """Removes the empty files of a copy that was under way when the server
+        was last stopped. Otherwise, copying again and choosing Skip would
+        leave them empty. The drive is mounted once this is done."""
+        try:
+            with open(self.journal) as f:
+                # A line can be cut off if the Mac lost power.
+                paths = list(dict.fromkeys(json.loads(x) for x in f if x.endswith('"\n')))
+        except (OSError, ValueError):
+            paths = []
+        end = time.time() + 50
+        while paths and not self.readonly:
+            try:
+                gone = self.remove_empty(paths)
+            except Exception as e:
+                note("failed: removing empty files: %s" % e)
+                if time.time() > end:
+                    self.keep_journal = True
+                    break  # the list is kept for the next start
+                time.sleep(2)
+                continue
+            os.remove(self.journal)
+            if gone:
+                note("removed %d empty files of the last copy" % len(gone))
+                alert("The last copy was interrupted",
+                      "%d files were not copied, because the phone was unplugged or the app "
+                      "restarted. Your files are still where they were.\n\n"
+                      "To finish, copy the same files again. When Finder says that files "
+                      "already exist, tick \"Apply to All\" and click Skip, so only the "
+                      "missing files are copied." % len(gone))
+            break
+        self.ready.set()
+
     def check_mount(self):
         """Notices that the drive went away in the middle of a copy. macOS's own
         WebDAV program crashes now and then (see "Crashes" in NOTES.md), and
@@ -1027,16 +1098,7 @@ class Fs(object):
                 return
             left = list(self.placeholders)
         # If the phone doesn't answer, this fails and is tried again later.
-        gone = []
-        for i in range(0, len(left), 25):
-            gone += self.b.remove_if_empty(left[i:i + 25])
-        self.invalidate()
-        for d in {posixpath.dirname(p) or "/" for p in left}:
-            names = self._dirlist(d)
-            for p in left:
-                e = names.get(posixpath.basename(p)) if posixpath.dirname(p) == d else None
-                if e is not None and e.size == 0:
-                    raise FsError(500, "an empty file is still there")
+        gone = self.remove_empty(left)
         with self.batch_lock:
             self.placeholders.clear()
             self.reached.clear()
@@ -1044,6 +1106,7 @@ class Fs(object):
             self.want_refresh = True
             self.lost = False
         self.was_mounted = False
+        self.forget()
         note("removed %d empty files; %d files had been copied" % (len(gone), self.filled))
         alert("The copy was interrupted",
               "macOS lost its connection to the phone drive. %d files were copied and %d "
@@ -1069,6 +1132,7 @@ class Fs(object):
             self.refused = False
             self.batch = 0
         n = 0
+        over = not left
         while left:
             # A new copy has started: leave the rest for later.
             if self.active or time.time() - self.last_change < idle:
@@ -1081,6 +1145,9 @@ class Fs(object):
             n += len(done)
             with self.batch_lock:
                 self.cleaned.update(done)
+            over = not left
+        if over and not self.placeholders:
+            self.forget()
         if n:
             self.invalidate()
             note("removed %d empty files left by a copy that stopped" % n)
@@ -1118,6 +1185,7 @@ class Fs(object):
 
     def watch_leftovers(self):
         awake = 0
+        self.finish_last()
         while True:
             time.sleep(5)
             try:
@@ -1367,6 +1435,9 @@ class Handler(BaseHTTPRequestHandler):
         def f():
             self.drain()
             p = self.rpath()
+            # The watcher mounts the drive when this works.
+            if not self.fs.ready.wait(4):
+                return self.reply(503, b"still tidying up", ctype="text/plain")
             e = self.fs.stat(p)
             if e is None:
                 return self.reply(404, b"not found", ctype="text/plain")
@@ -1621,7 +1692,7 @@ def main():
         if not adb:
             sys.exit("adb not found. Run: ./phone-in-finder setup")
         backend = AdbBackend(adb, a.root, a.serial, media_scan=not a.no_media_scan)
-    Handler.fs = Fs(backend, a.readonly, a.mount)
+    Handler.fs = Fs(backend, a.readonly, a.mount, "local" if a.local else a.serial or "")
     Handler.quiet = not a.verbose
     srv = Server(("127.0.0.1", a.port), Handler)
     threading.Thread(target=Handler.fs.watch_leftovers, daemon=True).start()

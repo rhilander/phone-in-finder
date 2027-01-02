@@ -64,6 +64,9 @@ FILES
 - Big copies: don't unplug until Finder finishes.
 - "PLEASE COPY AGAIN IN A MOMENT": the app is refreshing the phone drive so the
   copy won't stop part-way. Wait until Phone is back in Finder, then copy again.
+- "THE LAST COPY WAS INTERRUPTED": the phone was unplugged, or the app was
+  installed again, during a copy. Copy the same files again. When Finder says
+  that files already exist, tick "Apply to All" and click Skip.
 - "THE COPY WAS INTERRUPTED", or Finder's "ERROR CODE -8062" in a big copy: the
   part of macOS that connects Finder to the phone crashed. It is rare, and your
   files are still where they were. Wait for the app's pop-up and for Phone to
@@ -84,8 +87,8 @@ FILES
   before trying again.
 - EMPTY (0-BYTE) FILES ON THE PHONE: Finder makes an empty file for everything
   in a batch before copying. If a copy stops, the app removes the ones that
-  weren't reached after about 3 minutes. If you unplug first, they stay: copy
-  those files again. The originals are still on your Mac if you copied.
+  weren't reached after about 3 minutes, or when the phone is plugged in
+  again. The originals are still on your Mac if you copied.
 - Moving (Cmd-drag) deletes files from the Mac afterwards, and macOS doesn't
   always tell Finder that a file failed. For anything irreplaceable use a
   plain drag, which copies, then check and delete the originals yourself.
