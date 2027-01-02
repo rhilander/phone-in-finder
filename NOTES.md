@@ -99,6 +99,21 @@ collaborators.
   partly read: in the first failed run, files 513 to 532 took the places of
   clean ones without trouble. The Mac is kept awake (`caffeinate`) while files
   are being copied. Copies of 1,144, 1,231, 1,285 and 1,483 files worked on a real Mac.
+- **Crashes of macOS's own WebDAV program** (Finder error -8062). On
+  2027-01-02 a copy of 3,913 files stopped after 2,448. The server had no
+  errors; the system log showed `webdavfs_agent` killed ("pac violation"), and
+  macOS dropped the drive. The crash report points at the end of
+  `network_seqwrite_manager`, releasing its message port. In Apple's published
+  source (`webdav_network.c`) that runs at the same time as
+  `cleanup_seq_write` in another thread, which releases the other end of the
+  same port, once per uploaded file. So it looks like a rare timing bug in
+  macOS (once in about 7,600 files here) that the server can't prevent.
+  Instead it recovers: while a copy is unfinished, `check_mount` looks every
+  5 s whether the drive is still mounted. If it went away, `recover` removes
+  every file of the copy that has no data (also if fewer than 5, or the one
+  being sent), has the watcher mount the drive again, and a pop-up says to copy
+  again and choose Skip. Empty files must be gone first, or Skip would leave
+  them empty. Ejecting the drive when nothing is being copied is left alone.
 - **How Finder copies a batch** (seen in the same log): it first makes an empty
   file for *every* item, then for each one deletes it, makes it again and
   sends the data. So a copy that stops leaves empty files for everything it
@@ -274,6 +289,10 @@ folder.
   and then repaired all 67 partly read previews. **Not tested** on a real
   Mac: a big copy straight after such a repair, with the previews still in
   the cache.
+- Recovery after a crash of `webdavfs_agent` (2027-01): tested with the fake
+  tools: drive gone while a file is being sent, files with data kept, all others
+  removed, one pop-up, a new mount asked for. **Not tested** on a real Mac (to
+  try it: `killall webdavfs_agent` during a copy).
 - Speed fix (2026-12): tested with a fake `adb` that adds 0.25 s to every
   start. Listing a folder went from 0.5 s to under 0.02 s, and 40 one-file
   lookups from 10.5 s to 0.2 s. Copy, range read, move, copy, delete,
